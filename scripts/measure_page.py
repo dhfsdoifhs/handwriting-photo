@@ -1,0 +1,262 @@
+"""Read-only spacing diagnostics for upright ruled and plain pages. Pillow + numpy."""
+from pathlib import Path
+import argparse
+import numpy as np
+from PIL import Image
+
+def runs(mask):
+    edges = np.diff(np.r_[0, mask.astype(int), 0])
+    return np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)
+
+def locate(ink):
+    h,w = ink.shape
+    xs = np.linspace(.115*w,.885*w,33).astype(int)
+    panel = np.array([ink[:,a:b].mean(1) for a,b in zip(xs,xs[1:])])
+    mid = len(panel)//2
+    # Test continuity across the whole page before suppressing nearby peaks:
+    # a dotted guide or a fraction bar may be dark at the centre only.
+    profile=panel[mid-1:mid+2].max(0)
+    peaks=[]
+    for y in np.argsort(-profile):
+        if profile[y]<.43: break
+        if .04*h<y<.975*h and all(abs(y-p)>.007*w for p in peaks):
+            peaks.append(int(y))
+    pitch=.06*w
+    def peak(row,guess,r):
+        a,b = max(0,int(guess-r)),min(h,int(guess+r)+1)
+        idx=np.arange(a,b)
+        return int(idx[np.argmax(row[a:b]-.27*abs(idx-guess)/r)])
+    traces=[]
+    for y in sorted(peaks):
+        points=np.zeros(len(panel),int)
+        points[mid]=peak(panel[mid],y,.14*pitch)
+        for direction in [-1,1]:
+            prev=points[mid]
+            for j in range(mid+direction, len(panel) if direction==1 else -1,direction):
+                prev=peak(panel[j],prev,.10*pitch)
+                points[j]=prev
+        coverage=[]
+        for j,y0 in enumerate(points):
+            delta=max(1,round(.0018*w))
+            coverage.append(ink[max(0,y0-delta):y0+delta+1,xs[j]:xs[j+1]].any(axis=0).mean())
+        if np.median(coverage)>.83 and np.mean(np.array(coverage)>.73)>.63:
+            traces.append((np.mean(coverage),points))
+    chosen=[]
+    for score,points in sorted(traces,key=lambda item:-item[0]):
+        if all(abs(np.median(points-p))>.021*w for p in chosen):
+            chosen.append(points)
+    chosen.sort(key=np.median)
+    if len(chosen)<4: raise ValueError('too few continuous horizontal rules')
+    ds=np.diff(np.median(chosen,axis=1))
+    ds=ds[(ds>.024*w)&(ds<.125*w)]
+    if len(ds)<3: raise ValueError('no stable line pitch')
+    pitch=float(np.median(ds))
+    return xs,np.array(chosen),pitch
+
+def plain_rows(ink):
+    # Estimate text rhythm independently in three strips. A scanner border
+    # or a single tall title should not count as a line of prose.
+    h,w=ink.shape
+    bands=[]
+    for l,r in ((.08,.36),(.36,.65),(.65,.92)):
+        x,z=int(l*w),int(r*w)
+        proj=ink[:,x:z].mean(1)
+        sm=max(3,round(w*.008))
+        v=np.convolve(np.minimum(proj,.35),np.ones(sm)/sm,'same')
+        a,b=runs(v>max(.012,np.percentile(v,88)*.23))
+        candidates=[(i,j) for i,j in zip(a,b) if .009*w<j-i<.105*w and i>.014*h and j<.99*h]
+        centers=np.array([(i+j)/2 for i,j in candidates])
+        d=np.diff(centers)
+        d=d[(d>.020*w)&(d<.14*w)]
+        if len(d)<3: continue
+        p=float(np.median(d))
+        for i,j in candidates:
+            if .20*p<j-i<.98*p:
+                bands.append(((i+j)/2,p,ink[i:j,x:z]))
+    if len(bands)<5: raise ValueError('few separated text lines')
+    p=float(np.median([b[1] for b in bands]))
+    seen=[]
+    for c,step,mask in bands:
+        if abs(step/p-1)>.25: continue
+        if not any(abs(prev-c)<.5*p for prev in seen): seen.append(c)
+        yield min(seen,key=lambda prev:abs(prev-c)),step,mask
+
+def ruled_rows(ink,dotted):
+    xs,lines,p=locate(ink)
+    for top,base in zip(lines,lines[1:]):
+        pitch=float(np.median(base-top))
+        if not .78*p<pitch<1.23*p: continue
+        ref=np.interp(np.arange(xs[0],xs[-1]),(xs[:-1]+xs[1:])/2,base)
+        yy=np.arange(max(0,int(np.min(base)-pitch)), min(ink.shape[0],int(np.max(base)+pitch*.1)))
+        rel=(ref[None,:]-yy[:,None])/pitch
+        select=(rel>.045)&(rel<.91)
+        if dotted: select &= abs(rel-.66)>.050
+        mask=ink[yy,xs[0]:xs[-1]]&select
+        yield float(np.median(base)),pitch,(mask,rel)
+
+def measure(path,paper):
+    with Image.open(path) as im:
+        if im.getexif().get(274,1) not in (0,1): raise ValueError('upright originals only')
+        if im.mode not in ('RGB','RGBA','L') or min(im.size)<400:
+            raise ValueError('need upright RGB or L page, at least 400 px each side')
+        data=np.asarray(im)
+        gray=data[:,:,1] if data.ndim==3 else data
+        threshold=.76*float(np.median(gray[::12,::12]))
+        ink=gray<threshold
+    if not .002<ink.mean()<.40: raise ValueError('check contrast and background')
+    plain=paper=='plain'
+    groups={}
+    for center,pitch,obj in (plain_rows(ink) if plain else ruled_rows(ink,paper=='dotted')):
+        if plain:
+            mask=obj
+            marks=np.nonzero(mask)[0]/pitch
+        else:
+            mask,rel=obj
+            marks=rel[mask]
+        active=mask.sum(0)>=max(2,.029*pitch)
+        if active.mean()<.06: continue
+        start,end=runs(active)
+        gaps=start[1:]-end[:-1]
+        local=gaps[(gaps>=.018*pitch)&(gaps<(.28 if plain else .45)*pitch)]
+        if len(local)<(1 if plain else 3): continue
+        height=float(np.percentile(marks,97)-np.percentile(marks,3))
+        if height<.22: continue
+        groups.setdefault(center,[]).append((pitch,height,local,active.sum()))
+    if len(groups)<3: raise ValueError('insufficient written lines')
+    rows=[]
+    for parts in groups.values():
+        pitch=np.median([v[0] for v in parts])
+        height=np.median([v[1] for v in parts])
+        local=np.concatenate([v[2] for v in parts])
+        occupied=sum(v[3] for v in parts)
+        if len(local)>=3:
+            rows.append([pitch/ink.shape[1],height,np.median(local)/pitch/height,
+                         local.sum()/(occupied+local.sum())])
+    if len(rows)<3: raise ValueError('too few measurable gaps')
+    return len(rows),np.median(rows,0)
+
+def spacing(values, samples):
+    """Only the four spacing measures are comparable across different texts."""
+    if len(samples)<5:
+        raise ValueError('need at least five valid reference pages')
+    ref=np.sort(np.array(samples)[:,:4],axis=0)
+    med=np.median(ref,axis=0)
+    low,high=ref[1],ref[-2]
+    outside=np.maximum(np.maximum(low-values[:4],values[:4]-high),0.)
+    parts=np.array([8,4,4,9])*np.clip(1-outside/(.5*med),0,1)
+    return parts,low,med,high
+
+
+def plan(median, count, start, aspect, end):
+    """Map horizontal spacing measurements to vertical positions on a new page."""
+    if count < 1 or not (0 <= start < end <= 100) or not (0 < aspect <= 10):
+        raise ValueError("check rows, first/last available baseline and width/height")
+    step=100*median[0]*aspect
+    capacity=1+int(np.floor((end-start)/step+1e-8))
+    pages=(count+capacity-1)//capacity
+    last=start+(min(count,capacity)-1)*step
+    return step,capacity,pages,last
+
+def guidance(med, samples, obs, n, paper):
+    # Prefer the observed range; avoid overreacting to single-page estimates.
+    lo,hi=(spacing(obs,samples)[1::2] if len(samples)>=5 else (med*.85,med*1.15))
+    outside=(obs-np.clip(obs,lo,hi))/med
+    if n < 5:
+        print('可用行较少，建议先目视检查分行和空隙，勿据此自动重写。')
+        return
+    if max(abs(outside)) < .05:
+        print('未发现明显间距偏差，继续核对字形和内容。')
+        return
+    # Avoid changing multiple coupled dimensions in one iteration.
+    priority=0 if abs(outside[0])>.10 else int(np.argmax(abs(outside)))
+    if priority==0 and paper!='plain':
+        print('优先核查纸格、取景宽度和画幅。实线间距由印刷决定，不要挤压笔迹补偿。')
+        return
+    tighten=bool(outside[priority]>0)
+    pairs=[
+        ('让书写行靠近，末行提前，保留下方空白','加大基线间隔，保持相同的字形和缩进'),
+        ('减少正文占格高度，别撑满横格','让字身更高、靠近原来的基线'),
+        ('收紧常见字串内的空隙，先看连笔和角标','放开挤成一团的短字串，复核负号和角标'),
+        ('压缩同一串内部的留白，别动段间距','恢复单字间的小缝，保持整体纸格和段间距')]
+    print('优先核查',pairs[priority][0 if tighten else 1])
+
+def main():
+    import sys
+    if hasattr(sys.stdout,'reconfigure'):
+        sys.stdout.reconfigure(encoding='utf-8',errors='replace')
+    from hashlib import sha256
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--paper',choices=['dotted','ruled','plain'],required=True)
+    parser.add_argument('--reference',type=Path,nargs='+',required=True,help='One writer, one type of paper and text, no generated images')
+    parser.add_argument('--test',type=Path,nargs='*',default=[])
+    parser.add_argument('--lines',type=int,help='number of writing slots, including internal blank lines')
+    parser.add_argument('--start',type=float,help='first baseline as percentage of frame height')
+    parser.add_argument('--end',type=float,default=95,help='bottom safe baseline in percent')
+    parser.add_argument('--aspect',type=float,default=1.,help='output width divided by height')
+    args=parser.parse_args()
+    if (args.lines is None) != (args.start is None):
+        parser.error('use --lines and --start together')
+    counts={}
+    seen=set()
+    def read(path, label):
+        try:
+            with path.open('rb') as file:
+                digestor=sha256()
+                for chunk in iter(lambda:file.read(1024*1024), b''):
+                    digestor.update(chunk)
+                digest=digestor.digest()
+            if digest in seen:
+                print(label,'duplicate excluded')
+                return
+            seen.add(digest)
+            n,v=measure(path,args.paper)
+            counts[path]=n
+            print(label,n,*['%.3f'%item for item in v])
+            return v
+        except (ValueError,OSError,Image.DecompressionBombError) as e:
+            reason='unreadable file or unsupported image'
+            if isinstance(e,ValueError) and str(e).startswith(('too few','no stable','few separated','upright originals','need upright','check contrast')):
+                reason=str(e)
+            print(label,'manual review:',reason)
+    print('photo  rows  pitch/width  ink/pitch  gap/ink  gap_fraction')
+    usable=[]
+    refs=[]
+    for idx,p in enumerate(args.reference,1):
+        v=read(p,'ref-'+str(idx))
+        if v is None: continue
+        usable.append(v)
+        if counts[p]>=5:
+            refs.append(v)
+        else:
+            print('Short reference, observation only.')
+    has_full_refs=bool(refs)
+    can_score=len(refs)>=5
+    if not refs: refs=usable
+    if not refs: parser.error('no usable pages; inspect visually')
+    med=np.median(refs,axis=0)
+    print('reference median',len(refs),np.round(med,3))
+    if not can_score: print('Exploratory only: fewer than 5 distinct valid reference pages. No score.')
+    else:
+        _,lo,_,hi=spacing(med,refs)
+        print('trimmed reference band',np.round(lo,3),np.round(hi,3))
+    if args.lines is not None:
+        try:
+            step,cap,pages,last=plan(med,args.lines,args.start,args.aspect,args.end)
+        except ValueError as exc:
+            parser.error(str(exc))
+        print(f'书写区建议（仅同宽取景）  首行 {args.start:.1f}%  首页面末行 {last:.1f}%  行距约占画面高度 {step:.1f}%')
+        print(f'每页约 {cap} 格，至少 {pages} 页。实际以目标纸线为准，位置数字不要写到纸上。')
+    for idx,p in enumerate(args.test,1):
+        v=read(p,'test-'+str(idx))
+        if v is None: continue
+        print('relative deviations %',np.round(100*(v/med-1),1))
+        if not has_full_refs:
+            print('Short references, observation only.')
+            continue
+        guidance(med,refs,v,counts[p],args.paper)
+        if can_score and counts[p]>=5:
+            parts=spacing(v,refs)[0]
+            print('spacing only %.2f / 25'%parts.sum(),'parts',np.round(parts,2))
+
+if __name__=='__main__':
+    main()
