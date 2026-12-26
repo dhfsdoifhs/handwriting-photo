@@ -147,6 +147,13 @@ def spacing(values, samples):
     return parts,low,med,high
 
 
+def reference_check(refs):
+    """Hold out whole real pages in turn. Never use a generated test as a reference."""
+    if len(refs)<6:
+        raise ValueError('at least six different valid reference pages needed')
+    return np.array([spacing(page,refs[:i]+refs[i+1:])[0].sum()
+                     for i,page in enumerate(refs)])
+
 def plan(median, count, start, aspect, end):
     """Map horizontal spacing measurements to vertical positions on a new page."""
     if count < 1 or not (0 <= start < end <= 100) or not (0 < aspect <= 10):
@@ -189,6 +196,8 @@ def main():
     parser.add_argument('--paper',choices=['dotted','ruled','plain'],required=True)
     parser.add_argument('--reference',type=Path,nargs='+',required=True,help='One writer, one type of paper and text, no generated images')
     parser.add_argument('--test',type=Path,nargs='*',default=[])
+    parser.add_argument('--check-references',action='store_true',
+                        help='compare each original to the others (six usable pages or more)')
     parser.add_argument('--lines',type=int,help='number of writing slots, including internal blank lines')
     parser.add_argument('--start',type=float,help='first baseline as percentage of frame height')
     parser.add_argument('--end',type=float,default=95,help='bottom safe baseline in percent')
@@ -239,6 +248,14 @@ def main():
     else:
         _,lo,_,hi=spacing(med,refs)
         print('trimmed reference band',np.round(lo,3),np.round(hi,3))
+    if args.check_references:
+        if not has_full_refs or len(refs)<6:
+            print('实拍互测需要至少六张不同且每张至少五行的同类实拍，本次跳过。')
+        else:
+            baseline=reference_check(refs)
+            print('实拍逐页留出（仅疏密，满分 25）',np.round(baseline,2))
+            print('实拍互测范围 %.2f 至 %.2f，中位数 %.2f'%(baseline.min(),baseline.max(),np.median(baseline)))
+            print('实拍之间也有差异，勿据此换算笔迹相似率。')
     if args.lines is not None:
         try:
             step,cap,pages,last=plan(med,args.lines,args.start,args.aspect,args.end)
