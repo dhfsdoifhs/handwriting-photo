@@ -1,4 +1,4 @@
 interface:
   display_name: "手写照片 · 分享版"
   short_description: "用本人实拍校准字形、疏密和改笔，一次选择按样本或自定整洁度与涂改度"
-  default_prompt: "使用 $handwriting-photo，按我的实拍、纸样和正文写成照片。未选整洁度和涂改度时请一起问我，也可以让我选方案 S。"
+  default_prompt: "使用 $handwriting-photo，自动分析、按 95 分目标复核并改稿，按我的实拍、纸样和正文写成照片。未选整洁度和涂改度时请一起问我，也可以让我选方案 S。"
