@@ -7,7 +7,8 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image
-from measure_page import measure, spacing
+from measure_page import (measure, spacing, PAPERS, PLAIN_PAPERS, displayed_pixels,
+                          pixel_digest, edge_readings, mixed_gaps)
 
 TARGET = 95
 MAXIMA = ((9, 9, 7, 6, 4), (5, 5, 5), (5, 5, 5), (5, 5))
@@ -31,7 +32,7 @@ def require(condition, msg):
         raise ValueError(msg)
 
 
-def inspect_file(path, paper):
+def inspect_file(path, paper, profiles=None, details=None, guide=None):
     digest = hashlib.sha256()
     with path.open("rb") as f:
         for block in iter(lambda: f.read(1024 * 1024), b""):
@@ -39,9 +40,18 @@ def inspect_file(path, paper):
     with Image.open(path) as im:
         im.verify()
     values = None
-    if paper != "manual":
+    if paper == "manual" and guide is not None:
         try:
-            n, row = measure(path, paper)
+            with Image.open(path) as im:
+                pixels = displayed_pixels(im)
+                guide["pixels"] = pixel_digest(pixels)
+                if guide.get("want_edge"):
+                    guide["edge"] = edge_readings(pixels)
+        except (OSError, ValueError, IndexError):
+            pass
+    elif paper != "manual":
+        try:
+            n, row = measure(path, paper, details=details, profiles=profiles, guide=guide)
             if n >= 5 and np.isfinite(row).all() and min(row) > 0:
                 values = row
         except (OSError, ValueError, IndexError):
@@ -83,8 +93,10 @@ def gap_change(row, refs, paper):
     parts, lo, med, hi = spacing(row, refs)
     loss = np.array([8, 4, 4, 9]) - parts
     idx = int(loss.argmax())
-    if idx == 0 and paper != "plain":
+    if idx == 0 and paper not in PLAIN_PAPERS:
         action = "只核准底纸格数、页脚与取景宽度，避免挤压笔迹。"
+    elif idx in (2,3) and mixed_gaps(row, lo, hi):
+        action = "短缝宽度与占比偏向相反。分开看密集文字与公式，挑一个可比短串局部调整，别整页收放。"
     else:
         action = GAP[idx][0 if row[idx] > med[idx] else 1]
     return float(parts.sum()), {
@@ -95,15 +107,61 @@ def gap_change(row, refs, paper):
     }
 
 
-def review(job, folder):
+def spacing_feedback(row, refs, paper):
+    """Explain coupled effects without rescaling the score or the artwork."""
+    if len(refs) >= 5:
+        _, lo, med, hi = spacing(row, refs)
+    else:
+        # Same exploratory range as measure_page.guidance. No points.
+        med = np.median(refs, axis=0)
+        lo, hi = med * .85, med * 1.15
+    hints = []
+    if row[0] < lo[0] or row[0] > hi[0]:
+        if paper in PLAIN_PAPERS:
+            hints.append("先核对首末行和分段停顿，再看基线间距。")
+        else:
+            hints.append("先核纸格数和画幅，不改印刷行距来补偿字距。")
+    if row[1] < lo[1]:
+        hints.append("有效字身偏矮。保持纸格，让主笔向上伸、字脚贴近样本落点，不能再缩小字。")
+    elif row[1] > hi[1]:
+        hints.append("字身偏高。检查是否把角标或分式的高度套给了普通字。")
+    if mixed_gaps(row, lo, hi):
+        hints.append("短缝宽度和占比偏向相反。分别核对密集文字、公式及分句停顿，有的笔画可能已连在一起。只调整目视确认的一处。")
+    elif row[3] > hi[3]:
+        hints.append("同一串内空隙偏多。让相邻收笔和起笔靠近，保留分句停顿、段间空白与负号。")
+    elif row[3] < lo[3]:
+        hints.append("字串过密。参照原样恢复窄白缝，检查角标与运算符能否分开读。")
+    elif row[2] > hi[2] and row[1] >= lo[1]:
+        hints.append("短空隙相对字身偏宽。对照同字串的两个交接处，保留原有字高。")
+    elif row[2] < lo[2] and row[1] <= hi[1]:
+        hints.append("短空隙相对字身偏窄。检查相邻笔画有无误连。")
+    return {"values": np.round(row, 4).tolist(),
+            "delta_pct": np.round(100 * (row / med - 1), 1).tolist(),
+            "hints": hints}
+
+
+def crossing_note(previous, current, refs):
+    """Flag overshooting a measured band without modifying a candidate's rank."""
+    if "spacing" not in previous or "spacing" not in current:
+        return []
+    _, lo, _, hi = spacing(np.median(refs, axis=0), refs)
+    a, b = (np.array(r["spacing"]["values"]) for r in (previous, current))
+    across = ((a < lo) & (b > hi)) | ((b < lo) & (a > hi))
+    labels = ("行距占图宽", "字身占行高", "短缝相对字高", "短缝占比")
+    return [label for label, flag in zip(labels, across) if flag]
+
+
+def review(job, folder, reader=None):
+    require("pending" not in job, "有纸样或重合行未核对，请用 session.py status 查看")
+    reader = reader or inspect_file
     paper = job["paper"]
-    require(paper in ("dotted", "ruled", "plain", "manual"), "未知纸型")
+    require(paper in (*PAPERS, "manual"), "未知纸型")
     limit = job.get("limit", 5)
     require(type(limit) is int and limit > 0, "总稿数必须为正整数")
     refs, seen, history = [], set(), []
     require(isinstance(job["references"], list), "references 需要图片列表")
     for name in job["references"]:
-        digest, row = inspect_file(folder / name, paper)
+        digest, row = reader(folder / name, paper)
         if digest not in seen and row is not None:
             refs.append(row)
         seen.add(digest)
@@ -114,7 +172,7 @@ def review(job, folder):
     stale = 0
     focus = {}
     for number, item in enumerate(rounds, 1):
-        digest, row = inspect_file(folder / item["file"], paper)
+        digest, row = reader(folder / item["file"], paper)
         require(digest not in seen, "不能重复评分同一文件或使用原图充当候选")
         seen.add(digest)
         error = checks(item)
@@ -122,11 +180,28 @@ def review(job, folder):
         if second is not None:
             error = checks(second) or error
         record = {"round": number}
+        for obs in (item, second):
+            if obs is None:
+                continue
+            for field in ("transcript_match", "seen_marks", "seen_mix"):
+                if field in obs:
+                    record[field] = obs[field]
         history.append(record)
         stale += 1
         if error:
             record["error"] = error
             continue
+        for obs in (item, second):
+            if obs is None:
+                continue
+            if "target" in job:
+                require(obs.get("transcript_match") is True, "缺少正确稿的读回证据")
+            if "marks" in job:
+                require(obs.get("seen_marks") == job["marks"], "改笔处数未核对或不符合要求")
+                if "mark_mix" in job:
+                    require(obs.get("seen_mix") == job["mark_mix"], "数字、汉字、符号的改笔分配未核对")
+                if job["marks"] == 0:
+                    require(obs["visual"][2] == [None]*3, "零改笔不能获得手势分")
         mask, points, caps = visual(item)
         require(scope is None or mask == scope, "同页评审不可变更缺测项目")
         scope = mask
@@ -140,12 +215,24 @@ def review(job, folder):
             score, gap = gap_change(row, refs, paper)
             points.append(score)
             caps.append(25)
+            record["spacing"] = spacing_feedback(row, refs, paper)
+        elif refs and row is not None:
+            record["trend_only"] = spacing_feedback(row, refs, paper)
         total = sum(points)
         cap = sum(caps)
         record.update(earned=round(total, 4), possible=cap,
                       parts={k: round(v, 2) for k, v in zip(NAMES, points)},
                       eligible=(cap == 100 and total >= TARGET),
                       rechecked=second is not None)
+        if cap < 100:
+            record["available"] = dict(zip(NAMES, caps))
+            for name, maximum in zip(NAMES, caps):
+                if maximum == 0:
+                    record["parts"][name] = None
+        if best:
+            crossed = crossing_note(best[1], record, refs)
+            if crossed:
+                record["overshoot"] = crossed
         # Compare equivalent evidence. Do not prefer an unmeasurable candidate
         # because it happens to have fewer points available to lose.
         rank = (record["eligible"] and record["rechecked"], cap, total)
@@ -153,7 +240,9 @@ def review(job, folder):
             best = rank, record
             stale = 0
             losses = [c - s for c, s in zip(caps, points)]
-            idx = losses.index(max(losses))
+            # For equal point losses, prefer the weaker relative group instead
+            # of repeatedly defaulting to the first (letter shapes).
+            idx = max(range(len(losses)), key=lambda i: (losses[i], losses[i]/max(1,caps[i])))
             if max(losses) == 0:
                 focus = {}
             elif idx == 4:
@@ -183,7 +272,7 @@ def review(job, folder):
         out["avoid"] = history[-1].get("error", "上次未提升，改用另一处观察或换一种修法。")
         prev = history[-1].get("parts", {})
         drops = {k: round(v - prev[k], 2) for k, v in best[1]["parts"].items()
-                 if k in prev and v > prev[k]}
+                 if v is not None and prev.get(k) is not None and v > prev[k]}
         if drops:
             out["failed_change"] = drops
     return out

@@ -1,8 +1,93 @@
-"""Read-only spacing diagnostics for upright ruled and plain pages. Pillow + numpy."""
+"""Read-only spacing diagnostics for ruled and plain pages. Pillow + numpy."""
 from pathlib import Path
 import argparse
+from hashlib import sha256
 import numpy as np
 from PIL import Image
+
+PLAIN_PAPERS = ('plain', 'plain-blue')
+PAPERS = ('dotted', 'ruled', *PLAIN_PAPERS)
+
+
+def displayed_pixels(im):
+    """Read in EXIF display order. Keep the photo untouched."""
+    orientation = im.getexif().get(274, 1)
+    if im.mode not in ('RGB','RGBA','L') or min(im.size)<400:
+        raise ValueError('need RGB or L page, at least 400 px each side')
+    data = np.asarray(im)
+    if orientation in (0, 1):
+        return data
+    if orientation not in range(2, 9):
+        raise ValueError('invalid EXIF orientation')
+    if orientation >= 5:
+        data = data.swapaxes(0, 1)
+    if orientation in (3, 4, 7, 8):
+        data = data[::-1]
+    if orientation in (2, 3, 6, 7):
+        data = data[:, ::-1]
+    return data
+
+
+def pixel_digest(data):
+    """Exact displayed pixels, independent of file metadata, not a fuzzy match."""
+    key = sha256(str(data.shape).encode("ascii"))
+    key.update(np.ascontiguousarray(data))
+    return key.hexdigest()
+
+
+def edge_readings(data):
+    """Relative edge contrast at 1/900 of frame width. Not a blur score."""
+    gray = data[:, :, 1] if data.ndim == 3 else data
+    h, w = gray.shape
+    if w < 800:
+        return [None]*3
+    pad, scale = int(.115*w), w/900
+    readings = []
+    for band in np.array_split(gray[int(.155*h):int(.92*h), pad:-pad], 3):
+        white = float(np.median(band[::6, ::5]))
+        g = band[::max(1,h//1200)]
+        ink = g < .71*white
+        rows, cols = np.nonzero(ink[:,1:] ^ ink[:,:-1])
+        # Horizontal crossings reduce the influence of horizontal rules.
+        good = (cols>3*scale+1) & (cols<g.shape[1]-3*scale-2)
+        rows, cols = rows[good], cols[good]
+        if white < 60 or len(rows) < 100 or len(rows) > .2*g.size:
+            readings.append(None)
+            continue
+        def value(offset):
+            x = cols + .5 + scale*offset
+            i = x.astype(int)
+            return (1-(x-i))*g[rows,i] + (x-i)*g[rows,i+1]
+        left, right = value(-.5), value(.5)
+        delta = left-right
+        stroke = ((np.minimum(left,right) < .60*white) &
+                  (np.maximum(left,right) > .72*white) &
+                  ((value(-1.3)-value(1.3))*np.sign(delta) > .30*white))
+        if stroke.sum()<100 or len(np.unique(rows[stroke])) < .11*len(g):
+            readings.append(None)
+        else:
+            readings.append(round(float(np.percentile(abs(delta[stroke])/white, 75)), 3))
+    return readings
+
+
+def ink_mask(data, paper, guide=None):
+    """Measure only. Blue is an explicit reviewer choice, never a colour guess."""
+    if paper not in PAPERS:
+        raise ValueError('unknown paper')
+    gray = data[:, :, 1] if data.ndim == 3 else data
+    threshold = .76 * float(np.median(gray[::12, ::12]))
+    ink = gray < threshold
+    if paper == 'plain-blue':
+        if data.ndim != 3 or not ink.any():
+            raise ValueError('need visible blue body text in a colour photo')
+        blue = ink & ((data[:, :, 2].astype(np.int16) - data[:, :, 0]) > 38)
+        share = float(blue.sum() / ink.sum())
+        if guide is not None:
+            guide["blue_share"] = round(share, 3)
+        if share <= .5:
+            raise ValueError('not enough blue body text')
+        ink = blue
+    return ink
 
 def runs(mask):
     edges = np.diff(np.r_[0, mask.astype(int), 0])
@@ -53,7 +138,7 @@ def locate(ink):
     pitch=float(np.median(ds))
     return xs,np.array(chosen),pitch
 
-def plain_rows(ink):
+def plain_rows(ink, *, with_x=False):
     # Estimate text rhythm independently in three strips. A scanner border
     # or a single tall title should not count as a line of prose.
     h,w=ink.shape
@@ -72,41 +157,199 @@ def plain_rows(ink):
         p=float(np.median(d))
         for i,j in candidates:
             if .20*p<j-i<.98*p:
-                bands.append(((i+j)/2,p,ink[i:j,x:z]))
+                bands.append(((i+j)/2,p,ink[i:j,x:z],x))
     if len(bands)<5: raise ValueError('few separated text lines')
     p=float(np.median([b[1] for b in bands]))
     seen=[]
-    for c,step,mask in bands:
+    for c,step,mask,x in bands:
         if abs(step/p-1)>.25: continue
         if not any(abs(prev-c)<.5*p for prev in seen): seen.append(c)
-        yield min(seen,key=lambda prev:abs(prev-c)),step,mask
+        center=min(seen,key=lambda prev:abs(prev-c))
+        yield (center,step,mask,x) if with_x else (center,step,mask)
 
-def ruled_rows(ink,dotted):
-    xs,lines,p=locate(ink)
+def dotted_position(histograms):
+    """Find a repeated guide between two solid lines, ignoring ordinary writing."""
+    if len(histograms) < 4:
+        return None
+    profile = np.median(histograms, axis=0)
+    index = int(np.argmax(profile[6:95])) + 6
+    background = np.median(profile[10:90])
+    if profile[index] < max(.32, 2.4*background, background+.25):
+        return None
+    return index/100
+
+
+def double_borders(ink, xs, lines, pitch):
+    """Look for two separated peaks across most strips, not one thick stroke."""
+    radius = max(3, round(.145*pitch))
+    borders = []
+    for name, trace in (("top", lines[0]), ("bottom", lines[-1])):
+        hits = 0
+        for y, left, right in zip(trace, xs, xs[1:]):
+            strip = ink[max(0,y-radius):y+radius+1, left:right]
+            peaks = strip.mean(axis=1) > .55
+            if len(runs(peaks)[0]) >= 2:
+                hits += 1
+        if hits >= .65*len(trace):
+            borders.append(name)
+    return borders
+
+
+def ruled_rows(ink,dotted,guide=None,located=None):
+    xs,lines,p=located if located is not None else locate(ink)
+    if dotted and guide is not None:
+        guide["double_borders"] = double_borders(ink, xs, lines, p)
+    bands = []
+    histograms = []
     for top,base in zip(lines,lines[1:]):
         pitch=float(np.median(base-top))
         if not .78*p<pitch<1.23*p: continue
         ref=np.interp(np.arange(xs[0],xs[-1]),(xs[:-1]+xs[1:])/2,base)
         yy=np.arange(max(0,int(np.min(base)-pitch)), min(ink.shape[0],int(np.max(base)+pitch*.1)))
+        if dotted:
+            region=ink[yy,xs[0]:xs[-1]]
+            r,c=np.nonzero(region)
+            bins=np.clip(np.rint(100*((ref[c]-yy[r])/pitch)).astype(int),0,100)
+            counts=np.bincount(bins,minlength=101)
+            histograms.append(np.convolve(counts,np.ones(5),'same')/region.shape[1])
+        # Keep the baseline coordinates, not a floating-point copy of the page.
+        bands.append((float(np.median(base)),pitch,yy,ref))
+    dot = dotted_position(histograms) if dotted else None
+    if guide is not None and dotted:
+        guide["checked_intervals"] = len(histograms)
+        if dot is not None:
+            guide["dot_from_base"] = dot
+    # Retain the standard mask for small fluctuations in the detected peak.
+    offset = dot if dot is not None and abs(dot-.66)>.07 else .66
+    for base,pitch,yy,ref in bands:
         rel=(ref[None,:]-yy[:,None])/pitch
+        region=ink[yy,xs[0]:xs[-1]]
         select=(rel>.045)&(rel<.91)
-        if dotted: select &= abs(rel-.66)>.050
-        mask=ink[yy,xs[0]:xs[-1]]&select
-        yield float(np.median(base)),pitch,(mask,rel)
+        if dotted: select &= abs(rel-offset)>.050
+        yield base,pitch,(region&select,rel)
+    if dotted and dot is None:
+        if guide is not None:
+            guide["warning"] = "没有稳定测到成对的上点线和下实线。先看每行字脚下是否有连续横线，排除淡印、漏检或误选纸型。"
+        raise ValueError("dotted guide not confirmed")
+    if dot is not None and (dot < .16 or dot > .84):
+        if guide is not None:
+            guide["warning"] = "点线过于靠近相邻实线，可能混入墨迹统计。先核实纸样的点线位置，不据此修改字距。"
+        raise ValueError('dotted guide too close to a solid line for reliable spacing')
 
-def measure(path,paper):
+def line_profile(mask, rel, y):
+    """Aggregate ink counts in narrow bands. No pixels saved or changed."""
+    row, col = np.nonzero(mask)
+    bins = 96
+    if not len(col) or len(col) < .24 * mask.shape[0] ** 2:
+        return None
+    if rel is not None:
+        band = np.minimum(3, (rel[row, col] * 4.7).astype(int))
+    else:
+        band = row * 4 // mask.shape[0]
+    cells = band * bins + col * bins // mask.shape[1]
+    hist = np.bincount(cells, minlength=4*bins).reshape(4, bins)
+    if np.count_nonzero(hist.sum(0)) < .29 * bins:
+        return None
+    return y, np.sqrt(hist)
+
+
+def overlap_lines(candidate, source):
+    """Conservative warning for two or more distinctive lines in one source.
+
+    This is a review prompt only. Never score handwriting similarity with it.
+    """
+    if min(len(candidate), len(source)) < 2:
+        return []
+    def centered(a):
+        a = a - a.mean(axis=-1, keepdims=True)
+        return a.reshape(len(a), -1) / np.maximum(
+            np.linalg.norm(a, axis=(1, 2))[:, None], 1e-9)
+    a = np.stack([v for _, v in candidate])
+    b = np.stack([v for _, v in source])
+    width = a.shape[-1]
+    score = np.zeros((len(a), len(b)))
+    for dx in range(-2, 3):
+        left = centered(a[:, :, max(dx, 0):min(width, width + dx)])
+        right = centered(b[:, :, max(-dx, 0):min(width, width - dx)])
+        score = np.maximum(score, left @ right.T)
+    pairs = sorted(((score[i,j],i,j) for i,j in zip(*np.where(score >= .86))),
+                   reverse=True)
+    found, used_a, used_b = [], set(), set()
+    for _, i, j in pairs:
+        if i in used_a or j in used_b:
+            continue
+        used_a.add(i)
+        used_b.add(j)
+        found.append({"draft_y_pct":round(100*candidate[i][0],1),
+                      "source_y_pct":round(100*source[j][0],1)})
+    return sorted(found,key=lambda v:v["draft_y_pct"]) if len(found)>=2 else []
+
+
+def stroke_ratio(mask, pitch):
+    """Average run length relative to line pitch, not a physical pen width."""
+    horizontal = mask[:,0].sum() + np.sum(mask[:,1:] & ~mask[:,:-1])
+    vertical = mask[0,:].sum() + np.sum(mask[1:,:] & ~mask[:-1,:])
+    return 2 * mask.sum() / (horizontal + vertical) / pitch
+
+
+def ink_span(mask, pitch, marks, start, end):
+    """Rule-relative cues for comparison only, not a physical pen measurement."""
+    thickness = stroke_ratio(mask,pitch)
+    return [thickness, np.percentile(marks,10), start[0]/len(mask[0]),
+            (end[-1]-start[0])/len(mask[0])]
+
+
+def unruled_summary(panels, shape):
+    """Auxiliary row medians. Joined script can have very few short gaps."""
+    height,width=shape
+    rows,wide=[],[]
+    for center,parts in sorted(panels.items()):
+        pitch,body,stroke=np.median([q[:3] for q in parts], axis=0)
+        lengths=np.concatenate([q[3] for q in parts])
+        visible=lengths[(lengths>=.04)&(lengths<3)]
+        if len(visible)<3:
+            continue
+        gaps=np.concatenate([q[4] for q in parts])
+        pauses=gaps[(gaps>=.28)&(gaps<=1.4)]
+        if len(pauses)>=2:
+            wide.append(float(np.median(pauses)))
+        spaces=gaps[(gaps>=.018)&(gaps<=1.4)].sum()
+        # Gaps at panel boundaries are unknown and must not be invented.
+        span=(max(q[6] for q in parts)-min(q[5] for q in parts))/(.84*width)
+        rows.append((center/height,pitch/width,body,stroke,np.median(visible),
+                     spaces/(spaces+lengths.sum()),min(1.,span)))
+    if len(rows)<5:
+        return None
+    fields=("pitch_width","ink_pitch","stroke_pitch","run_pitch","space_share")
+    summary=dict(zip(fields,np.median(np.array(rows)[:,1:6],axis=0).round(4).tolist()))
+    if len(wide)>=5:
+        summary["wide_gap_pitch"]=round(float(np.median(wide)),4)
+    return dict(lines=len(rows), first_center_pct=round(100*float(rows[0][0]),1),
+                last_center_pct=round(100*float(rows[-1][0]),1),
+                full_lines=round(float(sum(r[-1] for r in rows)),2), values=summary)
+
+
+def measure(path,paper,details=None,profiles=None,guide=None):
+    """Optionally collect row locations for human inspection, outside scoring."""
     with Image.open(path) as im:
-        if im.getexif().get(274,1) not in (0,1): raise ValueError('upright originals only')
-        if im.mode not in ('RGB','RGBA','L') or min(im.size)<400:
-            raise ValueError('need upright RGB or L page, at least 400 px each side')
-        data=np.asarray(im)
-        gray=data[:,:,1] if data.ndim==3 else data
-        threshold=.76*float(np.median(gray[::12,::12]))
-        ink=gray<threshold
+        data=displayed_pixels(im)
+        if guide is not None:
+            guide["pixels"] = pixel_digest(data)
+            if guide.get("want_edge"):
+                guide["edge"] = edge_readings(data)
+        ink=ink_mask(data, paper, guide)
     if not .002<ink.mean()<.40: raise ValueError('check contrast and background')
-    plain=paper=='plain'
-    groups={}
-    for center,pitch,obj in (plain_rows(ink) if plain else ruled_rows(ink,paper=='dotted')):
+    plain=paper in PLAIN_PAPERS
+    left = int(.115*ink.shape[1])  # same sampling strip as locate()
+    groups,panels={},{}
+    ink_centers, cues = {}, {}
+    bands=plain_rows(ink,with_x=True) if plain else ruled_rows(ink,paper=='dotted',guide)
+    for center,pitch,obj,*x in bands:
+        if profiles is not None and not plain:
+            mask, rel = obj
+            profile = line_profile(mask, rel, (center-.36*pitch)/ink.shape[0])
+            if profile is not None:
+                profiles.append(profile)
         if plain:
             mask=obj
             marks=np.nonzero(mask)[0]/pitch
@@ -117,21 +360,59 @@ def measure(path,paper):
         if active.mean()<.06: continue
         start,end=runs(active)
         gaps=start[1:]-end[:-1]
+        if plain and guide is not None and active.mean()>=.08:
+            body=float(np.percentile(marks,97)-np.percentile(marks,3))
+            if .19<body<1:
+                panels.setdefault(center,[]).append((pitch,body,stroke_ratio(mask,pitch),
+                    (end-start)/pitch,gaps/pitch,x[0]+start[0],x[0]+end[-1]))
         local=gaps[(gaps>=.018*pitch)&(gaps<(.28 if plain else .45)*pitch)]
         if len(local)<(1 if plain else 3): continue
         height=float(np.percentile(marks,97)-np.percentile(marks,3))
         if height<.22: continue
         groups.setdefault(center,[]).append((pitch,height,local,active.sum()))
+        if details is not None:
+            # Point at ink, not an empty baseline when a fraction crosses a rule.
+            y = center if plain else center - float(np.median(marks))*pitch
+            ink_centers.setdefault(center, []).append(y)
+            if not plain:
+                cues[center] = ink_span(mask, pitch, marks, start, end)
+                if guide is not None:
+                    guide.setdefault("written_pct", []).append(round(100*float(center)/ink.shape[0],2))
+                    if len(local)>=7 and .25<height<.73 and end[-1]<len(active)-2:
+                        # Only a cue for rewriting this same line. Do not move
+                        # word breaks, indentation, margins or the actual ink.
+                        guide.setdefault("ink_spans", []).append(
+                            (100*float(y)/ink.shape[0], 100*(left+int(end[-1]))/ink.shape[1],
+                             int(active.sum()), int(local.sum()), height*pitch, ink.shape[1]))
+                    # Span of every contiguous inky run, not character width.
+                    spans = (end-start)/pitch
+                    spans = spans[(spans>=.04) & (spans<=1.4)]
+                    if len(spans)>=4:
+                        guide.setdefault("runs", []).append(float(np.median(spans)))
+    if plain and guide is not None:
+        auxiliary=unruled_summary(panels,ink.shape)
+        if auxiliary:
+            guide["unruled"]=auxiliary
     if len(groups)<3: raise ValueError('insufficient written lines')
     rows=[]
-    for parts in groups.values():
+    for center,parts in groups.items():
         pitch=np.median([v[0] for v in parts])
+        if profiles is not None and plain:
+            h,w = ink.shape
+            band = ink[max(0,int(center-.42*pitch)):int(center+.42*pitch),
+                       int(.08*w):int(.92*w)]
+            profile = line_profile(band, None, center/h)
+            if profile is not None:
+                profiles.append(profile)
         height=np.median([v[1] for v in parts])
         local=np.concatenate([v[2] for v in parts])
         occupied=sum(v[3] for v in parts)
         if len(local)>=3:
             rows.append([pitch/ink.shape[1],height,np.median(local)/pitch/height,
                          local.sum()/(occupied+local.sum())])
+            if details is not None:
+                details.append((float(np.median(ink_centers[center])/ink.shape[0]),
+                                len(local),rows[-1],cues.get(center)))
     if len(rows)<3: raise ValueError('too few measurable gaps')
     return len(rows),np.median(rows,0)
 
@@ -164,6 +445,10 @@ def plan(median, count, start, aspect, end):
     last=start+(min(count,capacity)-1)*step
     return step,capacity,pages,last
 
+def mixed_gaps(row, lo, hi):
+    return bool((row[2]>hi[2] and row[3]<lo[3]) or (row[2]<lo[2] and row[3]>hi[3]))
+
+
 def guidance(med, samples, obs, n, paper):
     # Prefer the observed range; avoid overreacting to single-page estimates.
     lo,hi=(spacing(obs,samples)[1::2] if len(samples)>=5 else (med*.85,med*1.15))
@@ -176,8 +461,11 @@ def guidance(med, samples, obs, n, paper):
         return
     # Avoid changing multiple coupled dimensions in one iteration.
     priority=0 if abs(outside[0])>.10 else int(np.argmax(abs(outside)))
-    if priority==0 and paper!='plain':
+    if priority==0 and paper not in PLAIN_PAPERS:
         print('优先核查纸格、取景宽度和画幅。实线间距由印刷决定，不要挤压笔迹补偿。')
+        return
+    if priority in (2,3) and mixed_gaps(obs,lo,hi):
+        print('短缝宽度与占比偏向相反。分开看连写、算式和短语停顿，先改目视确认的一处。')
         return
     tighten=bool(outside[priority]>0)
     pairs=[
@@ -191,9 +479,8 @@ def main():
     import sys
     if hasattr(sys.stdout,'reconfigure'):
         sys.stdout.reconfigure(encoding='utf-8',errors='replace')
-    from hashlib import sha256
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--paper',choices=['dotted','ruled','plain'],required=True)
+    parser.add_argument('--paper',choices=PAPERS,required=True)
     parser.add_argument('--reference',type=Path,nargs='+',required=True,help='One writer, one type of paper and text, no generated images')
     parser.add_argument('--test',type=Path,nargs='*',default=[])
     parser.add_argument('--check-references',action='store_true',
@@ -218,13 +505,18 @@ def main():
                 print(label,'duplicate excluded')
                 return
             seen.add(digest)
-            n,v=measure(path,args.paper)
+            guide={}
+            n,v=measure(path,args.paper,guide=guide)
+            if guide["pixels"] in seen:
+                print(label,'duplicate pixels excluded')
+                return
+            seen.add(guide["pixels"])
             counts[path]=n
             print(label,n,*['%.3f'%item for item in v])
             return v
         except (ValueError,OSError,Image.DecompressionBombError) as e:
             reason='unreadable file or unsupported image'
-            if isinstance(e,ValueError) and str(e).startswith(('too few','no stable','few separated','upright originals','need upright','check contrast')):
+            if isinstance(e,ValueError) and str(e).startswith(('too few','no stable','few separated','invalid EXIF','need RGB','check contrast','dotted guide','not enough blue','need visible','insufficient written')):
                 reason=str(e)
             print(label,'manual review:',reason)
     print('photo  rows  pitch/width  ink/pitch  gap/ink  gap_fraction')

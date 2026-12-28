@@ -1,0 +1,294 @@
+"""Small synthetic arrays and temporary files. No user's text or photos needed."""
+import io
+import json
+from contextlib import redirect_stdout
+from pathlib import Path
+import math
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+
+import numpy as np
+from PIL import Image, PngImagePlugin
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import measure_page as m
+import page_checks as pc
+import review
+import session
+
+
+class ReferenceChecks(unittest.TestCase):
+    def test_unruled_diagnostics_are_not_a_replacement_gap_score(self):
+        # A synthetic line with joined words, two long pauses and no short gap.
+        fragment=(40.,.47,.08,np.array([.64,.75,.64]),np.array([.55,.51]),100,223)
+        rows={120+50*i:[fragment] for i in range(4)}
+        self.assertIsNone(m.unruled_summary(rows,(700,800)))
+        rows[320]=[fragment]
+        signals=m.unruled_summary(rows,(700,800))
+        self.assertEqual(signals["lines"],5)
+        self.assertAlmostEqual(signals["values"]["wide_gap_pitch"],.53,places=3)
+        self.assertNotIn("spacing",signals)
+        self.assertFalse(pc.unruled_comparison([None,None],signals))
+        first=dict(values=dict(run_pitch=.5,wide_gap_pitch=.4))
+        ref=pc.unruled_comparison([first],signals)
+        self.assertEqual(ref["samples"],1)
+        self.assertIn("连续有墨",str(ref["hints"]))
+        self.assertIn("较大空隙",str(ref["hints"]))
+        self.assertNotIn("earned",ref)
+
+    def test_unruled_reference_median_weights_whole_pages(self):
+        a=dict(lines=14,values=dict(stroke_pitch=.05, run_pitch=.3,wide_gap_pitch=1.))
+        b=dict(lines=5,values=dict(stroke_pitch=.07, run_pitch=.6))
+        c=dict(lines=8,values=dict(stroke_pitch=.09, run_pitch=.9))
+        cue=pc.unruled_comparison([a,b,c])
+        self.assertEqual(cue["median"],dict(stroke_pitch=.07,run_pitch=.6))
+        self.assertNotIn("observed",cue)
+
+    def test_count_types_are_not_interchangeable(self):
+        self.assertEqual(pc.mark_counts("1/2/0"), (3,[1,2,0]))
+        self.assertEqual(pc.mark_counts(3), (3,None))
+        for bad in ("3/2", "-1", "1/2/-3", 1.5, True, "a/b/c"):
+            with self.assertRaises(ValueError):
+                pc.mark_counts(bad)
+
+    def test_mixed_gap_directions_are_local_only(self):
+        r = np.array([.06,.5,.15,.25])
+        draft = np.array([.06,.5,.19,.21])
+        feedback = review.spacing_feedback(draft,[r]*5,"dotted")
+        self.assertTrue(any("相反" in h for h in feedback["hints"]))
+        self.assertNotIn("整页缩小", str(feedback))
+        self.assertIn("相反",review.gap_change(draft,[r]*5,"dotted")[1]["change"])
+        message = io.StringIO()
+        with redirect_stdout(message):
+            m.guidance(r,[r]*5,draft,8,"dotted")
+        self.assertIn("相反",message.getvalue())
+        self.assertNotIn("收紧",message.getvalue())
+
+    def test_line_cue_can_shorten_or_open_without_scaling(self):
+        band = [[.06,.48,.12,.23],[.07,.54,.16,.26]]
+        r=dict(ink_spans=[(24,65,300,180,38,1100)])
+        tip=pc.line_tip(r,band,[.065,.50,.19,.37])
+        self.assertEqual(tip["shift_ink_height"],-1.)
+        self.assertLess(tip["try_end_pct"],tip["end_pct"])
+        r=dict(ink_spans=[(26,63,300,60,48,1000)])
+        self.assertGreater(pc.line_tip(r,band,[.065,.50,.19,.17])["shift_ink_height"],0)
+        self.assertIsNone(pc.line_tip(r,band,[.065,.50,.19,.24]))
+        self.assertIsNone(pc.line_tip(r,None,[.065,.50,.19,.17]))
+        self.assertIsNone(pc.line_tip(dict(ink_spans=[(24,88,300,60,40,1000)]),band,[.06,.5,.2,.17]))
+        r["warning"]="uncertain"
+        self.assertIsNone(pc.line_tip(r,band,[.065,.50,.19,.17]))
+
+    def test_focus_needs_two_bands_and_visual_evidence(self):
+        source=[.3,.32,.37]
+        sharp=pc.focus_check(source,[.49,.51,None])
+        self.assertIn("偏锐",pc.focus_repair(sharp,3))
+        self.assertIsNone(pc.focus_repair(sharp,4))
+        self.assertIsNone(pc.focus_repair(sharp,None))
+        self.assertIsNone(pc.focus_repair(pc.focus_check(source,[.45,None,.35]),2))
+        self.assertIsNone(pc.focus_repair(pc.focus_check(source,[.45,.19,.35]),1))
+        self.assertIn("减少柔化",pc.focus_repair(pc.focus_check(source,[.12,.12,.12]),2))
+
+    def test_unicode_nfc_and_visual_layout(self):
+        self.assertFalse(pc.transcript_errors("记：e\u0301\nA + 2", "记：é A+2"))
+        self.assertFalse(pc.transcript_errors("甲，乙 (3)f=1", "甲，\n乙(3) f = 1"))
+        for want, got in [("1.2", "12"), ("a²","a2"), ("T₁","T1"), ("−5","5"),
+                          ("Ø","0"), ("K","k"), ("20 km","20km"),
+                          ("x×y","xxy"), ("A B","AB"), ("问(2)甲","问甲"),
+                          ("A≥0","A>0"), ("a=(n+1)/5","a=n+1/5"), ("0", "O"),
+                          ("甲", "甲旧题"), ("(3)前","(3)前。")]:
+            with self.subTest(want=want,got=got):
+                self.assertTrue(pc.transcript_errors(want,got))
+
+    def test_mark_plan_counts_sites_not_groups(self):
+        self.assertEqual(pc.mark_plan(1,[4,6],5)["suggested"],1)
+        self.assertEqual(pc.mark_plan(1,[4,6],4.99)["suggested"],0)
+        self.assertEqual(pc.mark_plan(0,[8,4],25)["suggested"],0)
+        self.assertEqual(pc.mark_plan(3,[12],8)["suggested"],2)
+        for data in [(1,[],10),(0,[None],10),(-1,[1],2),(1,[1],0),(0,[1],math.inf)]:
+            with self.assertRaises(ValueError):
+                pc.mark_plan(*data)
+
+    def test_equivalent_lines_and_anchor_indices(self):
+        a = [(.1*i,8,[.05,.4,.12,.16+i*.01],[.05,.12,.1,.5]) for i in range(6)]
+        self.assertIsNone(pc.effective_lines(a[:4]))
+        self.assertEqual(pc.effective_lines(a),3)
+        ex = pc.examples([(4,a)], [.05,.4,.12,.20])
+        self.assertEqual(ex["typical"]["reference"],4)
+        self.assertEqual(ex["typical"]["y_pct"],40.)
+        self.assertLess(ex["close"]["gap_fraction"],ex["typical"]["gap_fraction"])
+        self.assertIsNone(pc.examples([(4,[])],[.05,.4,.12,.2]))
+
+    def test_spacing_alerts_do_not_override_an_unreliable_grid(self):
+        layout = dict(first_pct=19,last_written_pct=70,pitch_pct=6)
+        guide = dict(written_pct=[20,33,43,71])
+        self.assertNotIn("check",pc.layout_check(layout,guide))
+        guide["written_pct"].append(80)
+        self.assertIn("check",pc.layout_check(layout,guide))
+        guide["warning"] = "wrong grid"
+        self.assertIsNone(pc.layout_check(layout,guide))
+
+    def test_exif_display_order_all_eight_including_mirrors(self):
+        data = np.zeros((407,413),dtype=np.uint8)
+        data[0,0],data[0,-1],data[-1,0],data[-1,-1] = 1,2,3,4
+        im=Image.fromarray(data)
+        orders=["1234","2143","4321","3412","1324","3142","4231","2413"]
+        for code,expected in enumerate(orders,1):
+            im.getexif()[274] = code
+            a=m.displayed_pixels(im)
+            self.assertEqual(a.shape,(407,413) if code<=4 else (413,407))
+            self.assertEqual("".join(map(str,[a[0,0],a[0,-1],a[-1,0],a[-1,-1]])),expected)
+        self.assertEqual(im.getpixel((0,0)),1)
+
+    def test_softness_reads_edges_only_where_supported(self):
+        bands = np.full((900,900),230,dtype=np.uint8)
+        x = np.arange(900)
+        sharp = np.where((x%25)<5,40,230)
+        ramp = np.array([226,189,124,70,57,70,124,189,226]+[230]*16)
+        bands[140:355,:]=sharp
+        bands[400:580,:]=ramp[x%25]
+        copy = bands.copy()
+        top,middle,bottom=m.edge_readings(bands)
+        self.assertGreater(top,middle)
+        self.assertIsNone(bottom)
+        np.testing.assert_array_equal(copy,bands)
+        self.assertEqual(m.edge_readings(bands[:,:600]),[None]*3)
+        self.assertNotIn("check",pc.focus_check([top,None,None],[top,middle,None]))
+        self.assertIn("上",pc.focus_check([middle,None,None],[top,middle,None])["check"])
+        self.assertIn("check",pc.focus_check([None]*3,[top,middle,None]))
+
+
+class DiskFlow(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        self.page = self.base/"本地 page"
+        self.target = self.base/"target.txt"
+        self.target.write_text("3. 解 x₁=−2.5 m",encoding="utf-8-sig")
+        self.readback = self.base/"read.txt"
+        self.readback.write_text("3.解 x₁ = −2.5 m",encoding="utf8")
+        self.ref = self.pic("ref",1)
+        self.candidate = self.pic("candidate",2)
+
+    def pic(self,name,value):
+        path = self.base/(name+".png")
+        pixels = np.full((450,450),230,dtype=np.uint8)
+        pixels[22:80, :11] = value
+        info=PngImagePlugin.PngInfo()
+        info.add_text("caption",name)
+        Image.fromarray(pixels).save(path,pnginfo=info)
+        return path
+
+    def command(self, op, **options):
+        kw=dict(command=op, folder=self.page, paper="ruled", reference=[self.ref],
+                limit=1, image=self.candidate, checked=True, error=None,
+                notes=["top","line 2","none","lower"],scores=["78654","444","xxx","54"],
+                output=self.base/"out.png")
+        kw.update(options)
+        return session.process(SimpleNamespace(**kw))
+
+    def test_mark_limit_and_missing_readback(self):
+        self.command("start",target=self.target,marks=0)
+        for options in [dict(),dict(readback=self.target,seen_marks=0),
+                        dict(readback=self.readback),
+                        dict(readback=self.readback,seen_marks=-1),
+                        dict(readback=self.readback,seen_marks=0,scores=["78654","444","555","54"])]:
+            with self.assertRaises(ValueError):
+                self.command("rate",**options)
+        self.assertEqual(self.command("status")["action"],"generate")
+        r=self.command("rate",readback=self.readback,seen_marks=1)
+        self.assertEqual(r["action"],"no_valid_draft")
+        self.assertEqual(r["history"][0]["seen_marks"],1)
+        with self.assertRaises(ValueError):
+            self.command("finish")
+
+    def test_equal_total_cannot_hide_missing_type(self):
+        info=self.command("start",marks="1/1/1",limit=2)
+        self.assertEqual(info["marks"],3)
+        self.assertEqual(info["mark_mix"],[1,1,1])
+        with self.assertRaises(ValueError):
+            self.command("rate",seen_marks="3")
+        state=self.command("rate",seen_marks="2/1/0")
+        self.assertEqual(state["action"],"repair")
+        self.assertEqual(state["history"][0]["seen_mix"],[2,1,0])
+        self.assertIn("符号",state["change"])
+        state=self.command("rate",image=self.pic("second",4),seen_marks="1/1/1")
+        self.assertEqual(state["best"],2)
+        self.assertEqual(self.command("finish")["score"]["seen_mix"],[1,1,1])
+
+    def test_wrong_text_blocked_then_copy_verified(self):
+        self.command("start",target=self.target,marks=0,limit=2)
+        self.target.write_text("changed source file",encoding="utf8")
+        mistake=self.base/"mistake.txt"
+        mistake.write_text("3. 解 x₁=2.5 m",encoding="utf8")
+        r=self.command("rate",readback=mistake,seen_marks=0)
+        self.assertEqual(r["action"], "repair")
+        self.assertIn("−",r["change"])
+        self.assertFalse(r["history"][0]["transcript_match"])
+        with self.assertRaises(ValueError):
+            self.command("finish")
+        good=self.pic("fixed",7)
+        r=self.command("rate",readback=self.readback,seen_marks=0,image=good)
+        self.assertEqual(r["history"][1]["possible"],60)
+        self.assertTrue(r["history"][1]["transcript_match"])
+        out=self.command("finish")
+        self.assertEqual(out["selected"],2)
+        self.assertEqual(Path(out["output"]).read_bytes(),good.read_bytes())
+
+    def test_reencoded_identical_pixels_never_add_evidence(self):
+        ref2=self.pic("same visual content",1)
+        self.assertNotEqual(self.ref.read_bytes(),ref2.read_bytes())
+        info=self.command("start",limit=2,reference=[self.ref,ref2])
+        self.assertEqual(info["references"],1)
+        with self.assertRaises(ValueError):
+            self.command("rate",image=ref2)
+        self.command("rate")
+        with self.assertRaises(ValueError):
+            self.command("rate",image=self.pic("same draft",2))
+        self.assertEqual(len(self.command("status")["history"]),1)
+
+    def test_manual_dedup_and_focus_remain_available_without_spacing(self):
+        duplicate=self.pic("metadata changed",1)
+        r=self.command("start",paper="manual",reference=[self.ref,duplicate],softness=self.ref)
+        self.assertEqual((r["references"],r["usable_references"]),(1,0))
+        with self.assertRaises(ValueError):
+            self.command("rate",image=duplicate)
+        checked=self.command("rate")
+        self.assertEqual(checked["focus"]["observed"],[None,None,None])
+        self.assertNotIn("spacing",checked["history"][0])
+
+    def test_cursive_lines_survive_without_gaps(self):
+        paper=np.full((920,920),230,dtype=np.uint8)
+        for y in range(90,720,63):
+            for x in range(80,800,94):
+                paper[y:y+22,x:x+44]=25
+        page=self.base/"joined.png"
+        Image.fromarray(paper).save(page)
+        r=self.command("start",paper="plain",reference=[page],aspect=.7,
+                       first=10,last=93,lines=5,sample_marks=4,written_lines=6.)
+        self.assertEqual(r["usable_references"],0)
+        self.assertEqual(r["unruled"]["samples"],1)
+        self.assertGreater(r["s_marks"]["reference_lines"],5)
+        self.assertIn("短缝不足",r["layout"]["check"])
+        self.assertNotIn("band",r)
+
+    def test_unmeasurable_mark_rate_is_not_a_clean_page(self):
+        with self.assertRaises(ValueError):
+            self.command("start",sample_marks=0,written_lines=8.)
+        self.assertFalse(self.page.exists())
+
+    def test_no_false_pass_if_record_loses_readback(self):
+        self.command("start",target=self.target)
+        self.command("rate",readback=self.readback)
+        state=self.page/"review.json"
+        data=json.loads(state.read_text(encoding="utf8"))
+        del data["rounds"][0]["transcript_match"]
+        state.write_text(json.dumps(data),encoding="utf8")
+        with self.assertRaises(ValueError):
+            self.command("finish")
+
+
+if __name__ == "__main__":
+    unittest.main()
