@@ -27,6 +27,26 @@ def transcript_key(value):
     return re.sub(r"(?<![A-Za-zÀ-ÖØ-öø-ÿ0-9]) | (?![A-Za-zÀ-ÖØ-öø-ÿ0-9])", "", value)
 
 
+def script_checks(body):
+    """Flag cramped maths on the draft without presenting answers as a readback."""
+    rows = []
+    for number, line in enumerate(body.splitlines(), 1):
+        checks = []
+        if re.search(r"[₀-₉]+[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻ⁿ]|[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻ⁿ]+[₀-₉]", line):
+            checks.append("上下标")
+        if re.search(r"⁻[⁰¹²³⁴⁵⁶⁷⁸⁹ⁿ]", line):
+            checks.append("上标负号")
+        if checks and re.search(r"[/⁄∕]", line):
+            checks.append("分数线")
+        if checks:
+            rows.append(dict(target_line=number, inspect=checks))
+    if rows:
+        return dict(rows=rows[:6], total=len(rows),
+                    note="按底稿行号回看对应算式，下标、上标与斜分数线分开辨认。"
+                         "先独立读图，再核对。仅提示易错处，不能确认图上有这些笔画。")
+    return None
+
+
 def transcript_errors(target, readback):
     want, got = map(transcript_key, (target, readback))
     if want == got:

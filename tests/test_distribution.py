@@ -38,7 +38,7 @@ class SharePackage(unittest.TestCase):
                                    str(dest / "scripts/session.py"), "--help"],
                                   cwd=temp, capture_output=True, encoding="utf8", timeout=30)
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            for cmd in ("start", "rate", "confirm", "status", "recheck", "finish"):
+            for cmd in ("start", "rate", "confirm", "status", "recheck", "reject", "finish"):
                 self.assertIn(cmd, proc.stdout)
 
 

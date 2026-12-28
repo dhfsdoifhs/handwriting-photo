@@ -15,7 +15,7 @@ from measure_page import PAPERS, measure, overlap_lines, plan, spacing
 from review import check_applicability, inspect_file, require, review, visual
 from page_checks import (add_diagnostics, dotted_sheet, effective_lines, examples, mark_plan, paper_checks,
                          mark_counts, run_width, softness_reference, read_text,
-                         transcript_errors, transcript_key, unruled_comparison)
+                         script_checks, transcript_errors, transcript_key, unruled_comparison)
 
 FIELDS = ["pitch/width", "ink/pitch", "gap/ink", "gap_fraction"]
 NEXT = {
@@ -33,6 +33,32 @@ NEXT = {
 DELIVER = {"pass", "keep_best", "insufficient_evidence"}
 
 
+def compare_readback(job, path):
+    require("target" in job, "本页没有 --target，无法核对 --readback")
+    require(path is not None, "本页已锁定底稿，需另存本稿读回文字并提供 --readback")
+    source = Path(job["target"]["source"])
+    require(path.resolve() != source and not (source.is_file() and path.samefile(source)),
+            "请独立看图读回，不可将底稿文件用作读回")
+    return transcript_errors(job["target"]["text"], read_text(path))
+
+
+def reject_review(job, number, error, readback=None):
+    """Disqualify a previously accepted observation. Keep file, evidence and count."""
+    require("pending" not in job, "请先 confirm 核对当前待确认稿")
+    require(type(number) is int and 1 <= number <= len(job["rounds"]), "请核对要撤回的稿号")
+    require(isinstance(error, str) and error.strip(), "请写明后来发现的错误及位置")
+    old = job["rounds"][number-1]
+    require(all(old["checks"]) and all(old.get("recheck", old)["checks"]),
+            "该稿已是错稿，不可重复撤回")
+    record = dict(file=old["file"], sha256=old["sha256"], checks=[False]*3,
+                  error=error.strip(), prior_review=old)
+    if readback is not None:
+        differences = compare_readback(job, readback)
+        require(differences, "新读回与底稿一致。确认非文字错误时只用 --error 说明位置")
+        record.update(transcript_match=False, error="。".join([error.strip(), *differences]))
+    job["rounds"][number-1] = record
+
+
 def review_input(args, job):
     """Compare a separate visual transcription, never claim automatic OCR."""
     path = getattr(args, "readback", None)
@@ -42,12 +68,7 @@ def review_input(args, job):
         return observation(args)
     issues, evidence = [], {}
     if "target" in job:
-        require(path is not None, "本页已锁定底稿，需另存本稿读回文字并提供 --readback")
-        source = Path(job["target"]["source"])
-        require(path.resolve() != source and not (source.is_file() and path.samefile(source)),
-                "请独立看图读回，不可将底稿文件用作读回")
-        actual = read_text(path)
-        issues.extend(transcript_errors(job["target"]["text"], actual))
+        issues.extend(compare_readback(job, path))
         evidence["transcript_match"] = not issues
     else:
         require(path is None, "本页没有 --target，无法核对 --readback")
@@ -175,6 +196,9 @@ def start(args):
         content = read_text(target)
         job["target"] = dict(source=str(target.resolve()), text=content)
         info["target_chars"] = len(transcript_key(content))
+        risks = script_checks(content)
+        if risks:
+            info["script_checks"] = risks
     if marks is not None:
         info["marks"] = job["marks"] = marks
         if mix is not None:
@@ -362,6 +386,10 @@ class PageData:
 
 def state(job, folder, pages):
     result = page_state(job, folder, pages)
+    if "target" in job:
+        risks = script_checks(job["target"]["text"])
+        if risks:
+            result["script_checks"] = risks
     if result["action"] in {"generate", "repair", "revise", "recheck"}:
         if "target" in job:
             result["target_chars"] = len(transcript_key(job["target"]["text"]))
@@ -444,6 +472,12 @@ def process(args):
     job = load(folder)
     pages = PageData(collect=op == "rate" and args.checked and job["paper"] != "manual",
                      focus="softness" in job.get("initial",{}))
+    if op == "reject":
+        reject_review(job, args.number, args.error, getattr(args, "readback", None))
+        after = state(job, folder, pages)
+        after["rejected_round"] = args.number
+        save(folder, job)
+        return after
     before = state(job, folder, pages)
     action = before["action"]
     if op == "status":
@@ -522,7 +556,7 @@ def process(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for op in ("start", "rate", "confirm", "recheck", "status", "finish"):
+    for op in ("start", "rate", "confirm", "recheck", "reject", "status", "finish"):
         p = commands.add_parser(op)
         p.add_argument("folder", type=Path, help="private directory for one page")
         if op == "start":
@@ -541,6 +575,10 @@ def main():
             p.add_argument("--lines", type=int, help="planned slots including blank lines")
         elif op == "finish":
             p.add_argument("output", type=Path)
+        elif op == "reject":
+            p.add_argument("--round", dest="number", type=int, required=True, help="previously accepted draft number")
+            p.add_argument("--error", required=True, help="location and reason for late rejection")
+            p.add_argument("--readback", type=Path, help="optional corrected reading that differs from the original target")
         elif op == "confirm":
             flags = p.add_mutually_exclusive_group(required=True)
             flags.add_argument("--expected", help="why the paper and any flagged rows are correct")

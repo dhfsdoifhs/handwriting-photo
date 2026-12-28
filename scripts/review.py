@@ -192,6 +192,11 @@ def review(job, folder, reader=None):
         if second is not None:
             error = checks(second) or error
         record = {"round": number}
+        if "prior_review" in item:
+            require(error and item["prior_review"]["file"] == item["file"]
+                    and item["prior_review"]["sha256"] == item["sha256"],
+                    "撤回记录与原稿不符，不能据此导出")
+            record["withdrawn"] = True
         for obs in (item, second):
             if obs is None:
                 continue

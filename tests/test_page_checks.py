@@ -20,6 +20,18 @@ import session
 
 
 class ReferenceChecks(unittest.TestCase):
+    def test_script_checks_point_to_positions_without_supplying_the_readback(self):
+        body = "过程\n\np₁²/2+q₂³\nU⁻¹(y)\nh⁴₃"
+        risks = pc.script_checks(body)
+        self.assertEqual(risks["total"], 3)
+        self.assertEqual([item["target_line"] for item in risks["rows"]],[3,4,5])
+        self.assertEqual(risks["rows"][0]["inspect"],["上下标","分数线"])
+        self.assertEqual(risks["rows"][1]["inspect"],["上标负号"])
+        self.assertNotIn("p₁²", str(risks))
+        self.assertIsNone(pc.script_checks("v=4m/s\nx₁=2\n说明"))
+        many=pc.script_checks("x₁²\n"*8)
+        self.assertEqual((len(many["rows"]),many["total"]),(6,8))
+
     def test_signed_stems_across_resolutions(self):
         for pitch in [32, 46, 60, 110, 180]:
             y, x = np.indices((int(pitch*.65), 7*pitch))
@@ -363,6 +375,67 @@ class DiskFlow(unittest.TestCase):
         state.write_text(json.dumps(data),encoding="utf8")
         with self.assertRaises(ValueError):
             self.command("finish")
+
+    def test_late_rejection_falls_back_keeps_proof_and_never_overwrites_exports(self):
+        self.command("start",target=self.target,limit=2,marks=0)
+        self.command("rate",readback=self.readback,seen_marks=0)
+        other=self.pic("second",3)
+        self.command("rate",image=other,readback=self.readback,seen_marks=0,
+                     scores=["88654","555","xxx","55"])
+        issued=self.command("finish")
+        self.assertEqual(issued["selected"],2)
+        before=session.load(self.page)["rounds"][1]
+        corrected=self.base/"fresh reading.txt"
+        corrected.write_text("3.解 x = −2.5 m",encoding="utf8")
+        r=self.command("reject",number=2,error="第 1 行漏了角标",readback=corrected)
+        self.assertEqual((r["best"],r["rejected_round"],r["action"]),(1,2,"keep_best"))
+        self.assertTrue(r["history"][1]["withdrawn"])
+        self.assertFalse(r["history"][1]["transcript_match"])
+        self.assertNotIn("earned",r["history"][1])
+        after=session.load(self.page)["rounds"]
+        self.assertEqual(len(after),2)
+        self.assertEqual(after[1]["prior_review"],before)
+        self.assertEqual(len(self.command("status")["history"]),2)
+        with self.assertRaises(ValueError):
+            self.command("finish")
+        self.assertEqual(Path(issued["output"]).read_bytes(),other.read_bytes())
+        fixed=self.command("finish",output=self.base/"corrected.png")
+        self.assertEqual(Path(fixed["output"]).read_bytes(),self.candidate.read_bytes())
+        self.assertEqual(self.command("reject",number=1,error="页脚误读")["action"],"no_valid_draft")
+        with self.assertRaises(ValueError):
+            self.command("finish",output=self.base/"bad.png")
+
+    def test_late_rejection_validates_evidence_and_restores_repair(self):
+        self.command("start",target=self.target,limit=2,marks=0)
+        self.command("rate",readback=self.readback,seen_marks=0)
+        snapshot=(self.page/"review.json").read_bytes()
+        for kw in [dict(number=0),dict(number=-1),dict(number=2),dict(error=" "),
+                   dict(readback=self.target),dict(readback=self.readback)]:
+            args=dict(number=1,error="错字")
+            args.update(kw)
+            with self.assertRaises(ValueError):
+                self.command("reject",**args)
+            self.assertEqual((self.page/"review.json").read_bytes(),snapshot)
+        result=self.command("reject",number=1,error="上面有多余笔画")
+        self.assertEqual(result["action"],"repair")
+        self.assertIsNone(result["best"])
+        with self.assertRaises(ValueError):
+            self.command("reject",number=1,error="重复")
+        self.assertEqual(self.command("rate",readback=self.readback,seen_marks=0,
+                                      image=self.pic("fixed",4))["best"],2)
+
+    def test_pending_and_previously_failed_reviews_cannot_be_rejected(self):
+        draft=dict(file="earlier.png",sha256="example",checks=[True]*3)
+        job=dict(rounds=[draft],pending={})
+        with self.assertRaises(ValueError):
+            session.reject_review(job,1,"bad mark")
+        del job["pending"]
+        draft["recheck"]=dict(checks=[False]*3,error="already rejected")
+        with self.assertRaises(ValueError):
+            session.reject_review(job,1,"already invalid")
+        draft["recheck"]=dict(checks=[True]*3)
+        session.reject_review(job,1,"late reading")
+        self.assertEqual(job["rounds"][0]["prior_review"]["recheck"],draft["recheck"])
 
 
 if __name__ == "__main__":

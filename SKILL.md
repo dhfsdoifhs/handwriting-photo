@@ -11,7 +11,7 @@ description: 用当前使用者的手写实拍、纸样和正文生成或修改�
 2. 生成前读[校准说明](references/calibration.md)与[复核命令](references/auto-review.md)。先验算或转录，把可见正文和排版说明分开。能读写本地文件时，每页在新的私有工作目录用本技能的 `scripts/session.py start`，Windows 可用 `scripts/run.ps1`。只把同一人、同纸型的原始整页传给 `--reference`。照写、核定的题号与算式用 `--target`，明确划改数用 `--marks`，另给清晰度参考用 `--softness`。上点下实且带页眉的纸可用 `--template` 估算方图可写格数。按实际 `action` 继续。
 3. 见 `generate` 后给图像工具具体实拍、两处同字笔势、行首及末行位置。生成后**重新打开实际图片，先独立读回，再与底稿比对**。从页眉看到页脚，检查空白区旧题、虚实线、末行和改笔，逆查负号、角标、单位。`rate` 登记每稿，明确错误用 `--error`，核对正确才用 `--checked`。脚本不认字。不可把底稿复制当读回。
 4. `verify_overlap` 或 `verify_paper` 由助手放大检查所有提示处，再 `confirm`。`repair` 或 `revise` 必须真的改图并再次登记。每次只改一类有证据的偏差。改坏从 `best_file` 回退，纸格错时回到原纸，错误稿不当纸样。改完错字或划痕仍要复看整页柔度。`recheck` 要重新打开同一张从页尾独立复核。
-5. 每页默认最多五稿。已有正确稿后连续两稿未超过它就停。仅在 `pass`、`keep_best`、`insufficient_evidence` 时用 `finish` 导出选中稿。标明最终文件、稿数、选中稿、主要差距和缺项。完整量表达到 95 并复评通过才称本页内部达标。无正确稿交付核定文字并说明错处。无脚本条件按[降级复核](references/auto-review.md)做，工具中断如实说明。
+5. 每页默认最多五稿。已有正确稿后连续两稿未超过它就停。交付前重看选中图的易错位置，尤其是 `script_checks` 标记行的上下标、负号和分数线。已判正确又发现错误时，用 `reject --round` 撤回那稿，按返回动作继续。仅在 `pass`、`keep_best`、`insufficient_evidence` 时用 `finish` 导出选中稿。标明最终文件、稿数、选中稿、主要差距和缺项。完整量表达到 95 并复评通过才称本页内部达标。无正确稿交付核定文字并说明错处。无脚本条件按[降级复核](references/auto-review.md)做，工具中断如实说明。
 
 ## 先看图，一次问完
 
