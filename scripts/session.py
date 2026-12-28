@@ -12,7 +12,7 @@ import numpy as np
 from PIL import Image
 
 from measure_page import PAPERS, measure, overlap_lines, plan, spacing
-from review import inspect_file, require, review, visual
+from review import check_applicability, inspect_file, require, review, visual
 from page_checks import (add_diagnostics, dotted_sheet, effective_lines, examples, mark_plan, paper_checks,
                          mark_counts, run_width, softness_reference, read_text,
                          transcript_errors, transcript_key, unruled_comparison)
@@ -66,8 +66,7 @@ def review_input(args, job):
     if issues:
         return dict(checks=[False, False, False], error="。".join(issues), **evidence)
     obs = observation(args)
-    if job.get("marks") == 0:
-        require(obs["visual"][2] == [None]*3, "零改笔只检查有无，改笔分请填 xxx")
+    check_applicability(job, obs)
     return dict(obs, **evidence)
 
 

@@ -329,6 +329,67 @@ def unruled_summary(panels, shape):
                 full_lines=round(float(sum(r[-1] for r in rows)),2), values=summary)
 
 
+_ANGLES = np.arange(-32, 33, 2)
+_SLOPES = np.tan(np.deg2rad(_ANGLES))
+
+
+def stem_curve(mask, pitch):
+    """Near-vertical evidence in image coordinates, positive if the top leans right."""
+    dy = 2 * round(.095 * pitch)
+    reach = int(np.ceil(.70 * dy))
+    height, width = mask.shape
+    if dy < 6 or height < 1.4*dy or width <= 2*reach or mask.sum() < .10*pitch*pitch:
+        return None
+    step = max(1, int(pitch/55))
+    last = height-dy
+    top = mask[:last:step, reach:-reach]
+    mid = mask[dy//2:dy//2+last:step]
+    end = mask[dy::step]
+
+    def shift(offset):
+        return slice(reach+offset, width-reach+offset)
+
+    # Count aligned ink triplets. Average both middle pixels for odd offsets.
+    counts = []
+    offsets = np.arange(-reach, reach+1)
+    for dx in offsets:
+        pair = top & end[:, shift(-dx)]
+        hits = np.count_nonzero(pair & mid[:, shift((-dx)//2)])
+        if dx % 2:
+            hits = .5*(hits + np.count_nonzero(pair & mid[:, shift((-dx)//2+1)]))
+        counts.append(hits)
+    if max(counts) < max(12, .025*pitch*pitch/step):
+        return None
+    return np.interp(_SLOPES, offsets/dy, counts)
+
+
+def _stem_angle(curve):
+    peak = int(np.argmax(curve))
+    high, low = curve[peak], curve.min()
+    if peak in (0, len(curve)-1) or high <= 0 or high-low < .22*high:
+        return None
+    weights = np.maximum(0, curve - (.68*high + .32*low))
+    weights[abs(_ANGLES-_ANGLES[peak]) > 12] = 0
+    return float(np.average(_ANGLES, weights=weights))
+
+
+def stem_summary(bands):
+    """Weight a line once, even when several strips contributed. Never score."""
+    if len(bands) < 5:
+        return None
+    curves = np.array([v/v.max() for v in bands.values() if v.max() > 0])
+    if len(curves) < 5:
+        return None
+    center = _stem_angle(curves.mean(axis=0))
+    angles = [a for v in curves if (a := _stem_angle(v)) is not None]
+    if center is None or len(angles) < max(5, .6*len(curves)):
+        return None
+    spread = float(np.median(abs(np.asarray(angles)-center)))
+    if spread > 5:
+        return None
+    return dict(deg=round(center, 1), mad=round(spread, 1), lines=len(angles))
+
+
 def measure(path,paper,details=None,profiles=None,guide=None):
     """Optionally collect row locations for human inspection, outside scoring."""
     with Image.open(path) as im:
@@ -341,7 +402,7 @@ def measure(path,paper,details=None,profiles=None,guide=None):
     if not .002<ink.mean()<.40: raise ValueError('check contrast and background')
     plain=paper in PLAIN_PAPERS
     left = int(.115*ink.shape[1])  # same sampling strip as locate()
-    groups,panels={},{}
+    groups,panels,stems={},{},{}
     ink_centers, cues = {}, {}
     bands=plain_rows(ink,with_x=True) if plain else ruled_rows(ink,paper=='dotted',guide)
     for center,pitch,obj,*x in bands:
@@ -356,6 +417,10 @@ def measure(path,paper,details=None,profiles=None,guide=None):
         else:
             mask,rel=obj
             marks=rel[mask]
+        if guide is not None:
+            curve = stem_curve(mask, pitch)
+            if curve is not None:
+                stems[center] = stems.get(center, 0) + curve
         active=mask.sum(0)>=max(2,.029*pitch)
         if active.mean()<.06: continue
         start,end=runs(active)
@@ -389,6 +454,10 @@ def measure(path,paper,details=None,profiles=None,guide=None):
                     spans = spans[(spans>=.04) & (spans<=1.4)]
                     if len(spans)>=4:
                         guide.setdefault("runs", []).append(float(np.median(spans)))
+    if guide is not None:
+        direction = stem_summary(stems)
+        if direction:
+            guide["stems"] = direction
     if plain and guide is not None:
         auxiliary=unruled_summary(panels,ink.shape)
         if auxiliary:

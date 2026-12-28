@@ -89,6 +89,18 @@ def checks(item):
     return None
 
 
+def check_applicability(job, obs):
+    """Absent evidence cannot be scored, including on a later replay."""
+    plan = job.get("initial", {}).get("s_marks", {})
+    if job.get("marks") == 0 or plan.get("suggested") == 0:
+        require(obs["visual"][2] == [None]*3, "零改笔只检查有无，改笔分请填 xxx")
+    target = job.get("target", {}).get("text")
+    # Numeric Han characters, fractions, subscripts and circled digits may also
+    # be numbers. Their actual role and legibility require visual inspection.
+    if isinstance(target, str) and not any(c.isnumeric() for c in target):
+        require(obs["visual"][0][2] is None, "核定正文没有数字，字形第三位请填 x")
+
+
 def gap_change(row, refs, paper):
     parts, lo, med, hi = spacing(row, refs)
     loss = np.array([8, 4, 4, 9]) - parts
@@ -200,14 +212,14 @@ def review(job, folder, reader=None):
                 require(obs.get("seen_marks") == job["marks"], "改笔处数未核对或不符合要求")
                 if "mark_mix" in job:
                     require(obs.get("seen_mix") == job["mark_mix"], "数字、汉字、符号的改笔分配未核对")
-                if job["marks"] == 0:
-                    require(obs["visual"][2] == [None]*3, "零改笔不能获得手势分")
         mask, points, caps = visual(item)
+        check_applicability(job, item)
         require(scope is None or mask == scope, "同页评审不可变更缺测项目")
         scope = mask
         primary = points
         if second is not None:
             mask2, other, _ = visual(second)
+            check_applicability(job, second)
             require(mask2 == mask, "复核需使用相同的评分项")
             points = list(map(min, points, other))
         gap = None

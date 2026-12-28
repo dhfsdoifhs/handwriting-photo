@@ -20,6 +20,60 @@ import session
 
 
 class ReferenceChecks(unittest.TestCase):
+    def test_signed_stems_across_resolutions(self):
+        for pitch in [32, 46, 60, 110, 180]:
+            y, x = np.indices((int(pitch*.65), 7*pitch))
+            for degrees in [-22, -12, 0, 8, 18, 26]:
+                with self.subTest(pitch=pitch, degrees=degrees):
+                    mask = (x+y*np.tan(np.deg2rad(degrees))) % (.42*pitch) < .057*pitch
+                    curve = m.stem_curve(mask, pitch)
+                    result = m.stem_summary({i: curve for i in range(5)})
+                    self.assertEqual(result["lines"], 5)
+                    self.assertAlmostEqual(result["deg"], degrees, delta=3.)
+
+    def test_unstable_or_short_stems_are_silent(self):
+        self.assertIsNone(m.stem_curve(np.ones((12, 3), bool), 22))
+        self.assertIsNone(m.stem_curve(np.zeros((120, 200), bool), 75))
+        flat = np.ones(33)
+        peak = np.exp(-((np.arange(33)-16)/3)**2)
+        self.assertIsNone(m.stem_summary({i: peak for i in range(4)}))
+        self.assertIsNone(m.stem_summary({i: flat for i in range(9)}))
+        self.assertIsNone(m.stem_summary({i: np.roll(peak, 8 if i%2 else -8) for i in range(8)}))
+        self.assertIsNone(m.stem_summary({i: peak if i<4 else flat for i in range(6)}))
+
+    def test_direction_alert_needs_consistent_references_and_a_large_change(self):
+        def page(deg, spread=1):
+            return dict(deg=deg, mad=spread, lines=6)
+        ref = page(5)
+        self.assertIsNone(pc.stem_check([], page(20)))
+        self.assertIsNone(pc.stem_check([ref, None, None], page(20)))
+        self.assertIsNone(pc.stem_check([ref, page(-19)], page(20)))
+        self.assertIsNone(pc.stem_check([ref], page(12)))
+        self.assertIsNone(pc.stem_check([ref], page(16, 5)))
+        for aim, sign in [(17, '偏右'), (-6, '偏左')]:
+            alert = pc.stem_check([ref, page(4)], page(aim))
+            self.assertIn(sign, alert['check'])
+            self.assertEqual(alert['reference_deg'], 4.5)
+            self.assertNotIn('earned', alert)
+            self.assertNotIn('change', alert)
+
+    def test_stem_check_uses_best_and_never_replaces_decision(self):
+        folder = Path("private")
+        def guide(deg):
+            return {"stems": dict(deg=deg, mad=1, lines=9)}
+        job = {"references":["ref"],"rounds":[
+            dict(file=name,visual=[[0],[0],[0],[5,5]]) for name in ('best','last')]}
+        guides = {folder/'best':guide(16),folder/'last':guide(-16),folder/'ref':guide(0)}
+        data = SimpleNamespace(guides=guides)
+        decision = dict(best=1,history=[{},{}],action="revise",category="布局",change="原建议")
+        result = dict(decision)
+        pc.add_diagnostics(result,job,data,folder)
+        self.assertIn("偏右",result.pop("stem_check")["check"])
+        self.assertEqual(decision,result)
+        guides[folder/'best']['warning']="核对纸样"
+        pc.add_diagnostics(result,job,data,folder)
+        self.assertEqual(decision,result)
+
     def test_unruled_diagnostics_are_not_a_replacement_gap_score(self):
         # A synthetic line with joined words, two long pauses and no short gap.
         fragment=(40.,.47,.08,np.array([.64,.75,.64]),np.array([.55,.51]),100,223)
@@ -278,6 +332,27 @@ class DiskFlow(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.command("start",sample_marks=0,written_lines=8.)
         self.assertFalse(self.page.exists())
+
+    def test_zero_rate_and_numberless_target_block_points_before_saving(self):
+        paper=np.full((920,920),230,dtype=np.uint8)
+        for y in range(90,720,63):
+            for x in range(80,800,94):
+                paper[y:y+22,x:x+44]=25
+        page=self.base/"sample.png"
+        Image.fromarray(paper).save(page)
+        for f in [self.target,self.readback]:
+            f.write_text("山边的风。",encoding="utf8")
+        r=self.command("start",paper="plain",reference=[page],target=self.target,
+                       sample_marks=1,written_lines=1.)
+        self.assertEqual(r["s_marks"]["suggested"],0)
+        for form,marks in [("78654","xxx"),("78x54","555")]:
+            with self.assertRaises(ValueError):
+                self.command("rate",readback=self.readback,scores=[form,"444",marks,"54"])
+        self.assertEqual(self.command("status")["action"],"generate")
+        self.assertFalse(list(self.page.glob("draft-*")))
+        state=self.command("rate",readback=self.readback,scores=["78x54","444","xxx","54"])
+        self.assertEqual(state["history"][0]["possible"],53)
+        self.assertEqual(self.command("finish")["selected"],1)
 
     def test_no_false_pass_if_record_loses_readback(self):
         self.command("start",target=self.target)

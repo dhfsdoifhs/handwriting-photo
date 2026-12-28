@@ -26,6 +26,41 @@ def graded(file, loss=0):
 
 
 class ReviewPolicy(unittest.TestCase):
+    def test_no_gesture_points_when_sample_rate_rounds_to_zero(self):
+        page = graded("draft")
+        job = dict(paper="plain", references=[str(i) for i in range(6)], rounds=[page],
+                   initial=dict(s_marks=dict(sample_marks=1, suggested=0)))
+        def run():
+            return review.review(job, Path(), reader=lambda path, paper: (path.name, CENTER))
+        with self.assertRaisesRegex(ValueError, "零改笔"):
+            run()
+        page["visual"][2] = [None]*3
+        page["recheck"] = graded("draft")
+        with self.assertRaisesRegex(ValueError, "零改笔"):
+            run()
+        page["recheck"]["visual"][2] = [None]*3
+        result = run()
+        self.assertEqual(result["history"][0]["possible"], 85)
+        self.assertFalse(result["history"][0]["eligible"])
+        self.assertNotEqual(result["action"], "pass")
+
+    def test_visible_numbers_need_real_evidence_in_locked_text(self):
+        page = graded("draft")
+        page["transcript_match"] = True
+        job = dict(paper="plain", references=[str(i) for i in range(6)], rounds=[page],
+                   target=dict(text="Der See ist still."))
+        def run():
+            return review.review(job, Path(), reader=lambda path, paper: (path.name, CENTER))
+        with self.assertRaisesRegex(ValueError, "数字"):
+            run()
+        page["visual"][0][2] = None
+        self.assertEqual(run()["history"][0]["possible"], 93)
+        page["visual"][0][2] = 5
+        for text in ["x₂", "３", "½", "四", "第①题", "2+2"]:
+            job["target"]["text"] = text
+            with self.subTest(text=text):
+                self.assertEqual(run()["history"][0]["possible"], 100)
+
     def test_blue_body_is_opt_in_and_avoids_unsigned_wraparound(self):
         pixels = np.full((80, 80, 3), 255, dtype=np.uint8)
         pixels[1:5] = [16, 60, 175]

@@ -274,11 +274,37 @@ def unruled_comparison(samples, draft=None):
     return result
 
 
+def stem_check(samples, draft):
+    """Find a large change worth checking by eye. Never prescribe a target angle."""
+    reliable = [item for item in samples if item]
+    if not draft or not reliable or 2*len(reliable) < len(samples):
+        return None
+    values = [item["deg"] for item in reliable]
+    center = median(values)
+    spread = median(abs(v-center) for v in values)
+    if spread > 4 or max(values)-min(values) > 15:
+        return None
+    delta = draft["deg"]-center
+    limit = max(9., 3*spread, 3*draft["mad"], 3*median(i["mad"] for i in reliable))
+    if abs(delta) < limit:
+        return None
+    side = "偏右" if delta>0 else "偏左"
+    return dict(samples=len(values), reference_deg=round(center,1),
+                observed_deg=draft["deg"], lines=draft["lines"],
+                check=f"近竖向墨迹的上端相对原样{side}。先排除相机角度、弯行和公式占比。"
+                      "只核对两个相同字的长竖起止点。目视一致就保留，不强化倾斜，不转整页。")
+
+
 def add_diagnostics(result, job, pages, folder):
     """Report selected-page evidence separately from the latest attempt."""
     initial = job.get("initial", {})
     best = job["rounds"][result["best"]-1]
     guide = pages.guides[folder/best["file"]]
+    if guide.get("stems") and not guide.get("warning"):
+        source = [pages.guides[folder/p].get("stems") for p in job["references"]]
+        note = stem_check(source, guide["stems"])
+        if note:
+            result["stem_check"] = note
     if guide.get("unruled"):
         pages_in = [pages.guides[folder/p].get("unruled") for p in job["references"]]
         cues = unruled_comparison(pages_in,guide["unruled"])
