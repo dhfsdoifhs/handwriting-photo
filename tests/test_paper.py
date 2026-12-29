@@ -31,6 +31,32 @@ def sheet(top=True, bottom=True, dots=True, extra=1):
 
 
 class RuleChecks(unittest.TestCase):
+    def test_blank_double_footer_does_not_become_a_line_of_writing(self):
+        data=sheet(bottom=False)
+        data[784:786,50:-50]=True
+        data[743:745,50:-50:3]=True
+        edges=np.linspace(103,796,33).astype(int)
+        fixed=(edges,[np.full(32,y) for y in range(130,791,60)],60)
+        original=data.copy()
+        guide={}
+        rows=list(m.ruled_rows(data,True,guide,fixed))
+        self.assertEqual(guide["print_only_footer_pct"],87.78)
+        self.assertEqual(guide["checked_intervals"],11)
+        self.assertFalse(rows[-1][2][0].any())
+        self.assertFalse(list(m.ruled_rows(data,True,located=fixed))[-1][2][0].any())
+        self.assertTrue(list(m.ruled_rows(data,False,located=fixed))[-1][2][0].any())
+        np.testing.assert_array_equal(data,original)
+        guide["written_pct"]=[21.1,81.1]
+        placement=pc.layout_check(dict(first_pct=21,last_written_pct=81,pitch_pct=6),guide)
+        self.assertEqual(placement["last_observed"],81.1)
+        self.assertEqual(placement["print_only_footer_pct"],87.78)
+        # Even a short entry above the same double line must be retained.
+        data[761:779,140:166:6]=True
+        guide={}
+        written=list(m.ruled_rows(data,True,guide,fixed))
+        self.assertNotIn("print_only_footer_pct",guide)
+        self.assertTrue(written[-1][2][0].any())
+
     def test_borders_are_not_thick_bars_or_short_words(self):
         for top, bottom, expected in [(True,True,["top","bottom"]),(False,False,[]),
                                       (True,False,["top"]),(False,True,["bottom"])]:

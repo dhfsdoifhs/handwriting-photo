@@ -27,6 +27,25 @@ def transcript_key(value):
     return re.sub(r"(?<![A-Za-zÀ-ÖØ-öø-ÿ0-9]) | (?![A-Za-zÀ-ÖØ-öø-ÿ0-9])", "", value)
 
 
+def strike_checks(body, items):
+    """Warn about ambiguous deletions without changing exact transcript comparison."""
+    def folded(s):
+        # Superscripts, full-width signs and the mathematical minus can look
+        # like ordinary characters at phone-photo resolution. Hints only.
+        return "".join(unicodedata.normalize("NFKC", s).split()).replace("−", "-")
+    lines = [folded(line) for line in body.splitlines()]
+    hits = []
+    for order, item in enumerate(items, 1):
+        needle = folded(item)
+        require(needle and len(item.strip().splitlines()) == 1, "每个 --strike 请给一个非空的单行废字或短串")
+        rows = [number for number, line in enumerate(lines, 1) if needle in line]
+        if rows:
+            hits.append(dict(item=order, target_lines=rows[:6], total_lines=len(rows)))
+    return dict(checked=len(items), overlaps=hits,
+                note="按 --strike 顺序标号。若拟划去的字串也在正文中，自拟废笔可换字，指定原痕要锁定位置。"
+                     "每项最多列六行，忽略空白并合并近似的上下标和全半角。仅提示，仍须独立读回正文。")
+
+
 def script_checks(body):
     """Flag cramped maths on the draft without presenting answers as a readback."""
     rows = []
@@ -222,6 +241,9 @@ def layout_check(layout, guide):
     first, last = min(guide["written_pct"]), max(guide["written_pct"])
     result = dict(first_observed=first, last_observed=last,
                   planned=[layout["first_pct"],layout["last_written_pct"]])
+    if "print_only_footer_pct" in guide:
+        result["print_only_footer_pct"] = guide["print_only_footer_pct"]
+        result["footer_note"] = "末格只检测到印刷线附近的墨迹，未计入疏密。请目视核实该格是否有字。"
     pitch = layout["pitch_pct"]
     if abs(first-layout["first_pct"]) > pitch*.5 or abs(last-layout["last_written_pct"]) > pitch*.5:
         result["check"] = "可测首末行与预排相差超过半格。复看页眉、短行、末行及留白，先排除漏检和主动换行。"

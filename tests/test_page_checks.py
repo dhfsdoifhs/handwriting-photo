@@ -20,6 +20,22 @@ import session
 
 
 class ReferenceChecks(unittest.TestCase):
+    def test_strike_preview_checks_homographs_without_disclosing_body(self):
+        report = pc.strike_checks("冬天的早晨\n\na₁−b\n早晨", ["早晨", "晚", "１", "-"])
+        self.assertEqual(report["checked"], 4)
+        self.assertEqual([(h["item"], h["target_lines"]) for h in report["overlaps"]],
+                         [(1, [1, 4]), (3, [3]), (4, [3])])
+        self.assertNotIn("早晨", str(report))
+        self.assertTrue(pc.transcript_errors("a₁−b", "a1-b"))
+
+    def test_strike_preview_bounds_and_empty_items(self):
+        entry = pc.strike_checks("一\n"*8, ["一"])["overlaps"][0]
+        self.assertEqual(entry["total_lines"], 8)
+        self.assertEqual(len(entry["target_lines"]), 6)
+        for bad in [" ", "a\nb"]:
+            with self.assertRaises(ValueError):
+                pc.strike_checks("abc", [bad])
+
     def test_script_checks_point_to_positions_without_supplying_the_readback(self):
         body = "过程\n\np₁²/2+q₂³\nU⁻¹(y)\nh⁴₃"
         risks = pc.script_checks(body)
@@ -254,6 +270,39 @@ class DiskFlow(unittest.TestCase):
                 output=self.base/"out.png")
         kw.update(options)
         return session.process(SimpleNamespace(**kw))
+
+    def test_strike_preview_does_not_change_or_reveal_the_target(self):
+        info=self.command("start",target=self.target,marks="1/1/1",strike=["8","解","-"])
+        self.assertEqual(info["action"],"generate")
+        self.assertEqual([item["item"] for item in info["strike_checks"]["overlaps"]],[2,3])
+        log=self.page/"review.json"
+        snapshot=log.read_bytes()
+        self.assertNotIn(b"strike_checks",snapshot)
+        self.target.write_text("unrelated text",encoding="utf8")
+        fresh=self.command("status",strike=["8","注","+"],limit=3)
+        self.assertEqual(fresh["strike_checks"]["overlaps"],[])
+        self.assertEqual(fresh["mark_mix"],[1,1,1])
+        self.assertNotIn("strike_checks",self.command("status"))
+        self.assertEqual(self.command("status",strike=["解"])["strike_checks"]["overlaps"][0]["target_lines"],[1])
+        self.assertEqual(log.read_bytes(),snapshot)
+        # A successful preview never substitutes for the independent reading.
+        self.readback.write_text("3. x₁=−2.5 m",encoding="utf8")
+        result=self.command("rate",readback=self.readback,seen_marks="1/1/1")
+        self.assertFalse(result["history"][0]["transcript_match"])
+        self.assertEqual(result["action"],"no_valid_draft")
+
+    def test_invalid_preview_does_not_create_or_mutate_session(self):
+        for options in [dict(marks="1"),dict(target=self.target,marks="0"),
+                        dict(target=self.target,marks="0/0/0")]:
+            with self.assertRaises(ValueError):
+                self.command("start",strike=["旧"],**options)
+            self.assertFalse(self.page.exists())
+        self.command("start",target=self.target,marks=0)
+        log=self.page/"review.json"
+        before=log.read_bytes()
+        with self.assertRaises(ValueError):
+            self.command("status",strike=["旧"])
+        self.assertEqual(before,log.read_bytes())
 
     def test_mark_limit_and_missing_readback(self):
         self.command("start",target=self.target,marks=0)

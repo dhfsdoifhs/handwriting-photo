@@ -15,7 +15,7 @@ from measure_page import PAPERS, measure, overlap_lines, plan, spacing
 from review import check_applicability, inspect_file, require, review, visual
 from page_checks import (add_diagnostics, dotted_sheet, effective_lines, examples, mark_plan, paper_checks,
                          mark_counts, run_width, softness_reference, read_text,
-                         script_checks, transcript_errors, transcript_key, unruled_comparison)
+                         script_checks, strike_checks, transcript_errors, transcript_key, unruled_comparison)
 
 FIELDS = ["pitch/width", "ink/pitch", "gap/ink", "gap_fraction"]
 NEXT = {
@@ -462,9 +462,18 @@ def page_state(job, folder, pages):
 def process(args):
     folder = args.folder.resolve()
     op = args.command
+    def with_strikes(job, result):
+        items = getattr(args, "strike", None)
+        if not items:
+            return result
+        require("target" in job, "--strike 需要已锁定的 --target 底稿")
+        require(job.get("marks") != 0, "本页已指定零处划改")
+        return dict(result, strike_checks=strike_checks(job["target"]["text"], items))
+
     if op == "start":
         require(not folder.exists(), "该目录已存在。用 status 查看已有任务，新页请用新目录")
         job, result = start(args)
+        result = with_strikes(job, result)
         folder.mkdir(parents=True)
         save(folder, job)
         return result
@@ -481,7 +490,7 @@ def process(args):
     before = state(job, folder, pages)
     action = before["action"]
     if op == "status":
-        return before
+        return with_strikes(job, before)
     if op == "confirm":
         require(action in {"verify_overlap", "verify_paper"}, "没有等待确认的试稿")
         draft = job.pop("pending")
@@ -559,6 +568,8 @@ def main():
     for op in ("start", "rate", "confirm", "recheck", "reject", "status", "finish"):
         p = commands.add_parser(op)
         p.add_argument("folder", type=Path, help="private directory for one page")
+        if op in ("start", "status"):
+            p.add_argument("--strike", action="append", help="check one proposed deletion against the target, repeat per item")
         if op == "start":
             p.add_argument("--paper", required=True, choices=(*PAPERS, "manual"))
             p.add_argument("--reference", required=True, nargs="+", type=Path)

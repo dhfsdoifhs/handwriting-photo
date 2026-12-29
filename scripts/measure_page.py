@@ -197,8 +197,9 @@ def double_borders(ink, xs, lines, pitch):
 
 def ruled_rows(ink,dotted,guide=None,located=None):
     xs,lines,p=located if located is not None else locate(ink)
+    borders = double_borders(ink, xs, lines, p) if dotted else []
     if dotted and guide is not None:
-        guide["double_borders"] = double_borders(ink, xs, lines, p)
+        guide["double_borders"] = borders
     bands = []
     histograms = []
     for top,base in zip(lines,lines[1:]):
@@ -226,7 +227,17 @@ def ruled_rows(ink,dotted,guide=None,located=None):
         region=ink[yy,xs[0]:xs[-1]]
         select=(rel>.045)&(rel<.91)
         if dotted: select &= abs(rel-offset)>.050
-        yield base,pitch,(region&select,rel)
+        mask = region & select
+        # A second solid at the foot and a displaced dot row can look like a
+        # full line of tall ink. Keep all real writing on the last double rule.
+        if (dotted and dot is not None and "bottom" in borders
+                and base == float(np.median(lines[-1]))
+                and (mask & (rel < .16)).any(axis=0).mean() >= .8
+                and not (mask & (rel >= .16) & (abs(rel-offset) > .16)).any()):
+            if guide is not None:
+                guide["print_only_footer_pct"] = round(100*base/ink.shape[0],2)
+            mask.fill(False)
+        yield base,pitch,(mask,rel)
     if dotted and dot is None:
         if guide is not None:
             guide["warning"] = "没有稳定测到成对的上点线和下实线。先看每行字脚下是否有连续横线，排除淡印、漏检或误选纸型。"
