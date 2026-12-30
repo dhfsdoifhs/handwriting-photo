@@ -29,7 +29,13 @@ def displayed_pixels(im):
 
 
 def pixel_digest(data):
-    """Exact displayed pixels, independent of file metadata, not a fuzzy match."""
+    """Canonicalize lossless channel changes, without a fuzzy match."""
+    if data.ndim == 3 and data.shape[2] == 4 and np.all(data[:, :, 3] == 255):
+        data = data[:, :, :3]
+    if (data.ndim == 3 and data.shape[2] == 3
+            and np.array_equal(data[:, :, 0], data[:, :, 1])
+            and np.array_equal(data[:, :, 0], data[:, :, 2])):
+        data = data[:, :, 0]
     key = sha256(str(data.shape).encode("ascii"))
     key.update(np.ascontiguousarray(data))
     return key.hexdigest()

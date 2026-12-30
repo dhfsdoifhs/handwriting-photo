@@ -459,6 +459,76 @@ def page_state(job, folder, pages):
     return result
 
 
+def check_holdout(job, folder, pages, result, paths):
+    """Read a reserved set only after selection. Never feed it into the ranking."""
+    require(result["action"] in DELIVER, "选稿尚未确定，留出的原样请在定稿后再看")
+    require(job["paper"] != "manual", "纯目视模式无法复算疏密")
+    # state() has already inspected all original references and drafts,
+    # including rejected ones. Exclude their bytes and displayed pixels.
+    seen = {digest for digest, _ in pages.results.values()}
+    pixels = {g["pixels"] for g in pages.guides.values() if g.get("pixels")}
+    control, skipped = [], []
+    for index, path in enumerate(paths, 1):
+        source = path.resolve(strict=True)
+        digest, vector = pages.read(source, job["paper"])
+        signature = pages.guides[source].get("pixels")
+        require(digest not in seen and (not signature or signature not in pixels),
+                f"留出样本第 {index} 页与原样、试稿或另一留出页重复，请核对原始文件")
+        seen.add(digest)
+        if signature:
+            pixels.add(signature)
+        if vector is None:
+            skipped.append(index)
+        else:
+            control.append(vector)
+    report = dict(selected=result["best"], supplied=len(paths), usable=len(control),
+                  unmeasured=skipped, maximum=25, drafts=[],
+                  note="只复算疏密。不能验证书写者身份、同页裁切或是否参与过出图。"
+                       "不改变原分、选稿、缺项或达标状态。")
+    if len(control) < 5:
+        report["missing"] = "可测留出页不足五张，不能给出独立疏密分。"
+        return report
+    refs = [pages.results[folder / name][1] for name in job["references"]]
+    refs = [v for v in refs if v is not None]
+    if len(refs) >= 5:
+        # Identify disjoint trimmed bands, not statistical significance.
+        _, lo, _, hi = spacing(refs[0], refs)
+        _, other_lo, _, other_hi = spacing(control[0], control)
+        report["separate_bands"] = [label for label, gap in
+                                    zip(FIELDS, (hi < other_lo) | (other_hi < lo)) if gap]
+
+    def points(row, samples):
+        return round(float(spacing(row, samples)[0].sum()), 4)
+
+    for draft, record in zip(job["rounds"], result["history"]):
+        if "error" in record:
+            continue
+        number = record["round"]
+        row = pages.results[folder / draft["file"]][1]
+        original = points(row, refs) if "spacing" in record else None
+        reserved = points(row, control) if row is not None else None
+        report["drafts"].append(dict(round=number, primary=original, holdout=reserved))
+    first = report["drafts"][0]
+    best = next(r for r in report["drafts"] if r["round"] == result["best"])
+    report["baseline"] = first["round"]
+    if best is first:
+        report["comparison"] = "选中稿就是首个正确稿，不能比较前后变化。"
+    elif any(r[k] is None for r in (first, best) for k in ("primary", "holdout")):
+        report["comparison"] = "首个正确稿或选中稿缺测，不能判定两组变化方向。"
+    else:
+        delta = {k: round(best[k]-first[k], 4) for k in ("primary", "holdout")}
+        report["delta"] = delta
+        product = delta["primary"] * delta["holdout"]
+        if product < 0:
+            report["comparison"] = "两组变化方向相反，需检查题型、行长和取景差异，不能据此声称稳定改善。"
+        elif product == 0:
+            report["comparison"] = "至少一组疏密分持平，没有一致的变化方向。"
+        else:
+            report["comparison"] = ("两组疏密分均提高。" if delta["holdout"] > 0
+                                    else "两组疏密分均降低。")
+    return report
+
+
 def process(args):
     folder = args.folder.resolve()
     op = args.command
@@ -490,6 +560,8 @@ def process(args):
     before = state(job, folder, pages)
     action = before["action"]
     if op == "status":
+        if getattr(args, "holdout", None):
+            before["holdout"] = check_holdout(job, folder, pages, before, args.holdout)
         return with_strikes(job, before)
     if op == "confirm":
         require(action in {"verify_overlap", "verify_paper"}, "没有等待确认的试稿")
@@ -537,6 +609,12 @@ def process(args):
         pixels = pages.guides[src].get("pixels")
         if pixels:
             require(pixels not in job.get("reference_pixels", []), "试稿与原样的像素相同")
+            # Older sessions may have hashed opaque alpha or grey RGB channels.
+            # Reuse the same cache as the scoring pass for those originals.
+            for name in job["references"]:
+                pages.read(folder/name, job["paper"])
+                require(pages.guides[folder/name].get("pixels") != pixels,
+                        "试稿与原样的像素相同")
             require(all(pages.guides[folder/d["file"]].get("pixels") != pixels
                         for d in job["rounds"]), "图像像素相同，不能作为新稿")
         name = f"draft-{len(job['rounds'])+1:02d}-{sha[:10]}{suffix}"
@@ -570,6 +648,8 @@ def main():
         p.add_argument("folder", type=Path, help="private directory for one page")
         if op in ("start", "status"):
             p.add_argument("--strike", action="append", help="check one proposed deletion against the target, repeat per item")
+        if op == "status":
+            p.add_argument("--holdout", type=Path, nargs="+", help="reserved same-writer pages for a read-only spacing check after selection")
         if op == "start":
             p.add_argument("--paper", required=True, choices=(*PAPERS, "manual"))
             p.add_argument("--reference", required=True, nargs="+", type=Path)

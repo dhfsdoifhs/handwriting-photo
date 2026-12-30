@@ -8,6 +8,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image, PngImagePlugin
@@ -20,6 +21,17 @@ import session
 
 
 class ReferenceChecks(unittest.TestCase):
+    def test_equivalent_channels_do_not_create_an_independent_page(self):
+        grey=np.arange(90,dtype=np.uint8).reshape(9,10)
+        rgb=np.repeat(grey[:,:,None],3,axis=2)
+        opaque=np.dstack([rgb,np.full_like(grey,255)])
+        self.assertEqual(m.pixel_digest(grey),m.pixel_digest(rgb))
+        self.assertEqual(m.pixel_digest(opaque),m.pixel_digest(rgb))
+        opaque[2,2,3]=250
+        self.assertNotEqual(m.pixel_digest(opaque),m.pixel_digest(rgb))
+        rgb[2,2,2]+=1
+        self.assertNotEqual(m.pixel_digest(grey),m.pixel_digest(rgb))
+
     def test_strike_preview_checks_homographs_without_disclosing_body(self):
         report = pc.strike_checks("冬天的早晨\n\na₁−b\n早晨", ["早晨", "晚", "１", "-"])
         self.assertEqual(report["checked"], 4)
@@ -303,6 +315,93 @@ class DiskFlow(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.command("status",strike=["旧"])
         self.assertEqual(before,log.read_bytes())
+
+    def test_holdout_requires_a_final_choice_and_independent_pages(self):
+        self.command("start",limit=1)
+        with self.assertRaisesRegex(ValueError,"定稿"):
+            self.command("status",holdout=[self.base/"not opened.png"])
+        self.command("rate")
+        log=self.page/"review.json"
+        snapshot=log.read_bytes()
+        other=self.pic("extra",3)
+        for invalid in ([self.ref],[self.candidate],[other,other],
+                        [self.pic("same as ref",1)],[self.pic("same as draft",2)],
+                        [other,self.pic("new file same pixels",3)]):
+            with self.assertRaisesRegex(ValueError,"重复"):
+                self.command("status",holdout=invalid)
+        info=self.command("status",holdout=[other])["holdout"]
+        self.assertIn("missing",info)
+        self.assertEqual(info["unmeasured"],[1])
+        self.assertEqual(info["drafts"],[])
+        self.assertEqual(log.read_bytes(),snapshot)
+
+    def test_older_page_does_not_accept_an_opaque_copy_of_an_original(self):
+        saved=self.base/"copy.png"
+        with Image.open(self.ref) as im:
+            im.convert("RGBA").save(saved)
+        self.assertEqual(self.command("start",reference=[self.ref,saved])["references"],1)
+        job=session.load(self.page)
+        job.pop("reference_pixels")
+        session.save(self.page,job)
+        with self.assertRaisesRegex(ValueError,"原样的像素相同"):
+            self.command("rate",image=saved)
+        self.assertEqual(session.load(self.page)["rounds"],[])
+        self.command("rate")
+        with self.assertRaisesRegex(ValueError,"重复"):
+            self.command("status",holdout=[saved])
+
+    def test_holdout_exposes_opposite_direction_without_changing_rank(self):
+        # Use the real byte and pixel duplicate checks. Supply known spacing
+        # vectors so the synthetic review has a predictable reversed result.
+        refs=[self.pic("ref"+str(i),i) for i in range(3,8)]
+        extra=[self.pic("other"+str(i),i) for i in range(8,13)]
+        fixed=self.pic("fixed",14)
+        better=self.pic("better",15)
+        original=session.inspect_file
+        def inspect(path,paper,**kwargs):
+            digest,_=original(path,paper,**kwargs)
+            with Image.open(path) as im:
+                value=im.getpixel((1,40))
+            fraction=.3 if 8<=value<=12 or value==14 else .2
+            return digest,np.array([.06,.45,.15,fraction])
+        with patch.object(session,"inspect_file",side_effect=inspect):
+            self.command("start",reference=refs,limit=3)
+            self.command("rate",error="漏一字",checked=False,scores=None,notes=None)
+            self.command("rate",image=fixed)
+            self.command("rate",image=better)
+            log=self.page/"review.json"
+            snapshot=log.read_bytes()
+            before=self.command("status")
+            info=self.command("status",holdout=extra)
+            check=info.pop("holdout")
+            self.assertEqual(before,info)
+            self.assertEqual([r["round"] for r in check["drafts"]],[2,3])
+            self.assertEqual((check["baseline"],check["selected"]),(2,3))
+            self.assertEqual(check["delta"],dict(primary=9.0,holdout=-6.0))
+            self.assertEqual(check["separate_bands"],["gap_fraction"])
+            self.assertIn("相反",check["comparison"])
+            self.assertIn("missing",self.command("status",holdout=extra[:4])["holdout"])
+            self.assertEqual(log.read_bytes(),snapshot)
+            self.assertEqual(self.command("finish")["selected"],3)
+
+    def test_holdout_cannot_reinstate_a_withdrawn_draft_or_fill_points(self):
+        self.command("start",limit=2)
+        self.command("rate")
+        self.command("rate",image=self.pic("extra",3))
+        self.command("reject",number=1,error="标点读错")
+        pages=[self.pic("hold"+str(i),i) for i in range(4,9)]
+        original=session.inspect_file
+        def inspect(path,paper,**kwargs):
+            digest,_=original(path,paper,**kwargs)
+            return digest,np.array([.06,.45,.15,.2])
+        with patch.object(session,"inspect_file",side_effect=inspect):
+            s=self.command("status",holdout=pages)
+            self.assertEqual(s["holdout"]["drafts"],[dict(round=2,primary=None,holdout=25.0)])
+            self.assertNotIn("delta",s["holdout"])
+            self.assertEqual(s["history"][1]["possible"],60)
+            self.assertIsNone(s["history"][1]["parts"].get("疏密"))
+            with self.assertRaisesRegex(ValueError,"重复"):
+                self.command("status",holdout=[self.candidate])
 
     def test_mark_limit_and_missing_readback(self):
         self.command("start",target=self.target,marks=0)
