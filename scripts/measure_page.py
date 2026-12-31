@@ -307,6 +307,37 @@ def overlap_lines(candidate, source):
     return sorted(found,key=lambda v:v["draft_y_pct"]) if len(found)>=2 else []
 
 
+def page_pattern(ink):
+    """In-memory spatial evidence for rescans. Downweight page edges and rules."""
+    h,w = ink.shape
+    r,c = np.arange(136)*h//135, np.arange(96)*w//95
+    grid = np.add.reduceat(ink, r[:-1], axis=0, dtype=np.int32)
+    grid = np.add.reduceat(grid, c[:-1], axis=1)
+    area = np.diff(r)[:, None] * np.diff(c)[None, :]
+    field = np.sqrt(grid/area)[7:-7, 7:-7]
+    field -= field.mean(axis=1, keepdims=True)
+    field -= field.mean(axis=0, keepdims=True)
+    return w/h, field.astype(np.float32) / max(float(np.sqrt((field*field).sum())),1e-7)
+
+
+def possible_copy(pattern, profiles, known):
+    """Identify near-coincident whole pages, never score writer similarity."""
+    if pattern is None or not profiles or len(profiles)<2:
+        return None
+    aspect, field = pattern
+    for tag, other, lines in known:
+        if other is None or not lines or len(lines)<2:
+            continue
+        ratio, prior = other
+        if abs(aspect-ratio) > .018*min(aspect,ratio) or np.sum(field*prior)<.88:
+            continue
+        matches = [v["draft_y_pct"] for v in overlap_lines(profiles, lines)
+                   if abs(v["draft_y_pct"]-v["source_y_pct"])<.7]
+        if len(matches)>=2:
+            return dict(matches=tag, rows_pct=matches[:5])
+    return None
+
+
 def stroke_ratio(mask, pitch):
     """Average run length relative to line pitch, not a physical pen width."""
     horizontal = mask[:,0].sum() + np.sum(mask[:,1:] & ~mask[:,:-1])
@@ -412,6 +443,46 @@ def stem_summary(bands):
     return dict(deg=round(center, 1), mad=round(spread, 1), lines=len(angles))
 
 
+def faint_locations(data, ink, located, standard):
+    """Look for additional rows without changing the ink mask or any score."""
+    gray = data[:, :, 1] if data.ndim==3 else data
+    try:
+        levels = locate(gray < .91*float(np.median(gray[::12, ::12])))
+    except (ValueError, IndexError):
+        return None
+    _, new, pitch = levels
+    mid = np.median(new,axis=1)
+    def regular(y, step):
+        return int(np.count_nonzero(np.abs(np.diff(y)/step-1)<.1))
+    steady = regular(mid,pitch)
+    if located is None:
+        # A whole page of very pale printing has no dark anchors. Require
+        # a long regular series, still only for visual inspection.
+        if steady<12 or steady<.9*(len(mid)-1) or mid[-1]-mid[0]<.62*ink.shape[0]:
+            return None
+    else:
+        _, old, base = located
+        raw = np.median(old,axis=1)
+        if (steady<8 or steady<.72*(len(mid)-1) or abs(base/pitch-1)>.08
+                or steady<regular(raw,base)+3):
+            return None
+        closest = np.min(np.abs(mid[:,None]-raw),axis=0)
+        if np.count_nonzero(closest<.12*pitch)<.75*len(raw):
+            return None
+    more = []
+    try:
+        _measure_ink(ink,'ruled',more,None,None,levels)
+    except (ValueError, IndexError):
+        return None
+    if len(more)<max(5,len(standard)+2):
+        return None
+    extra = [round(100*y,1) for y,*_ in more if not any(
+        abs(y-x)<.25*pitch/ink.shape[0] for x,*_ in standard)]
+    if len(extra)>=2:
+        return dict(standard_rows=len(standard) or None, candidate_rows=len(more), extra_y_pct=extra)
+    return None
+
+
 def measure(path,paper,details=None,profiles=None,guide=None):
     """Optionally collect row locations for human inspection, outside scoring."""
     with Image.open(path) as im:
@@ -422,11 +493,31 @@ def measure(path,paper,details=None,profiles=None,guide=None):
                 guide["edge"] = edge_readings(data)
         ink=ink_mask(data, paper, guide)
     if not .002<ink.mean()<.40: raise ValueError('check contrast and background')
+    if guide is not None and guide.get("want_pattern"):
+        guide["pattern"] = page_pattern(ink)
+    if paper=='ruled' and guide is not None and guide.get("check_faint"):
+        located=None
+        rows=[]
+        try:
+            located=locate(ink)
+            result=_measure_ink(ink,paper,rows,profiles,guide,located)
+        finally:
+            # Preserve the original failure on a page with too few lines.
+            cue=faint_locations(data,ink,located,rows)
+            if cue:
+                guide["faint_rules"]=cue
+        if details is not None:
+            details.extend(rows)
+        return result
+    return _measure_ink(ink,paper,details,profiles,guide,None)
+
+
+def _measure_ink(ink,paper,details,profiles,guide,located):
     plain=paper in PLAIN_PAPERS
     left = int(.115*ink.shape[1])  # same sampling strip as locate()
     groups,panels,stems={},{},{}
     ink_centers, cues = {}, {}
-    bands=plain_rows(ink,with_x=True) if plain else ruled_rows(ink,paper=='dotted',guide)
+    bands=plain_rows(ink,with_x=True) if plain else ruled_rows(ink,paper=='dotted',guide,located)
     for center,pitch,obj,*x in bands:
         if profiles is not None and not plain:
             mask, rel = obj
@@ -593,7 +684,8 @@ def main():
         parser.error('use --lines and --start together')
     counts={}
     seen=set()
-    def read(path, label):
+    originals=[]
+    def read(path, label, reference=False):
         try:
             with path.open('rb') as file:
                 digestor=sha256()
@@ -604,12 +696,24 @@ def main():
                 print(label,'duplicate excluded')
                 return
             seen.add(digest)
-            guide={}
-            n,v=measure(path,args.paper,guide=guide)
+            guide={"want_pattern":True,"check_faint":True}
+            profiles=[]
+            try:
+                n,v=measure(path,args.paper,profiles=profiles,guide=guide)
+            finally:
+                if guide.get("faint_rules"):
+                    print(label,'inspect faint rules at % (no extra score)',guide["faint_rules"]["extra_y_pct"])
             if guide["pixels"] in seen:
                 print(label,'duplicate pixels excluded')
                 return
             seen.add(guide["pixels"])
+            pattern=guide.get("pattern")
+            suspect=possible_copy(pattern,profiles,originals)
+            if suspect:
+                print(label,'possible copy of',suspect['matches'],'excluded, check rows %',suspect['rows_pct'])
+                return
+            if reference:
+                originals.append((label,pattern,profiles))
             counts[path]=n
             print(label,n,*['%.3f'%item for item in v])
             return v
@@ -622,7 +726,7 @@ def main():
     usable=[]
     refs=[]
     for idx,p in enumerate(args.reference,1):
-        v=read(p,'ref-'+str(idx))
+        v=read(p,'ref-'+str(idx),True)
         if v is None: continue
         usable.append(v)
         if counts[p]>=5:

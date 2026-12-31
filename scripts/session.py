@@ -11,7 +11,7 @@ import tempfile
 import numpy as np
 from PIL import Image
 
-from measure_page import PAPERS, measure, overlap_lines, plan, spacing
+from measure_page import PAPERS, measure, overlap_lines, plan, possible_copy, spacing
 from review import check_applicability, inspect_file, require, review, visual
 from page_checks import (add_diagnostics, dotted_sheet, effective_lines, examples, mark_plan, paper_checks,
                          mark_counts, run_width, softness_reference, read_text,
@@ -31,6 +31,8 @@ NEXT = {
     "no_valid_draft": "没有正确稿可导出。说明问题并交付已核对文字。",
 }
 DELIVER = {"pass", "keep_best", "insufficient_evidence"}
+FAINT_NOTE = "按图高百分比核对淡线附近的文字、图表和短式。新增位置只供目视检查，不参与评分或划改折算。"
+COPY_NOTE = "纸面比例、墨迹分布和至少两行位置高度重合。已排除疑似副本，请目视核实。不能据此判断书写者身份。"
 
 
 def read_transcription(job, path):
@@ -170,16 +172,28 @@ def start(args):
         require(0 < aspect <= 10 and 0 <= first < last <= 100 and lines > 0, "请核对画幅、首末行和所需格数")
     refs, hashes, rows, observed, positions, blue = [], [], [], [], [], []
     usable, spans, widths, pixels, plain = [], [], [], [], []
-    for p in args.reference:
+    known, excluded, faint = [], [], []
+    screen = args.paper != "manual" and len(args.reference)>1
+    for idx, p in enumerate(args.reference,1):
         path = p.resolve(strict=True)
-        details, guide = [], {}
-        sha, row = inspect_file(path, args.paper, details=details, guide=guide)
+        details, guide = [], {"want_pattern":screen, "check_faint":True}
+        profiles = [] if screen else None
+        sha, row = inspect_file(path, args.paper, details=details, profiles=profiles, guide=guide)
         fingerprint = guide.get("pixels")
         if sha.hex() in hashes or (fingerprint and fingerprint in pixels):
             require(sample_marks is None, "样本有重复，请去重后重数划改")
             continue
+        pattern = guide.get("pattern")
+        suspect = possible_copy(pattern, profiles, known)
+        if suspect:
+            require(sample_marks is None, f"输入第 {idx} 页疑似第 {suspect['matches']} 页的副本，请核对去重后重数划改")
+            excluded.append(dict(input_index=idx, **suspect))
+            continue
+        known.append((idx, pattern, profiles))
         refs.append(str(path))
         hashes.append(sha.hex())
+        if guide.get("faint_rules"):
+            faint.append(dict(reference=len(refs), **guide["faint_rules"]))
         if fingerprint:
             pixels.append(fingerprint)
         if guide.get("unruled"):
@@ -203,6 +217,10 @@ def start(args):
         job["reference_pixels"] = pixels
     info = dict(action="generate", references=len(refs), usable_references=len(rows),
                 limit=args.limit, python=sys.executable, metrics=FIELDS)
+    if excluded:
+        info["possible_copies"] = dict(excluded=excluded, note=COPY_NOTE)
+    if faint:
+        info["faint_rules"] = dict(references=faint, note=FAINT_NOTE)
     if target is not None:
         content = read_text(target)
         job["target"] = dict(source=str(target.resolve()), text=content)
@@ -369,8 +387,9 @@ def writing_cues(sources, candidate=None):
 
 class PageData:
     """Reuse analysis only inside this command. Never save line profiles."""
-    def __init__(self, collect=False, focus=False):
-        self.collect = collect
+    def __init__(self, collect=False, focus=False, patterns=False):
+        self.collect = collect or patterns
+        self.patterns = patterns
         self.focus = focus
         self.results = {}
         self.rows = {}
@@ -381,7 +400,8 @@ class PageData:
         if path not in self.results:
             self.rows[path] = []
             self.profiles[path] = [] if self.collect else None
-            self.guides[path] = {"want_edge": True} if self.focus else {}
+            self.guides[path] = {"want_edge": self.focus, "want_pattern": self.patterns,
+                                 "check_faint": True}
             self.results[path] = inspect_file(path, paper, profiles=self.profiles[path],
                                               details=self.rows[path], guide=self.guides[path])
         return self.results[path]
@@ -439,6 +459,8 @@ def page_state(job, folder, pages):
             record["paper_guide"] = {k: guide[k] for k in ("dot_from_base","checked_intervals","warning") if k in guide}
         if job["paper"] == "plain-blue":
             record["blue_share"] = guide.get("blue_share")
+        if guide.get("faint_rules"):
+            record["faint_rules"] = dict(**guide["faint_rules"], note=FAINT_NOTE)
     if result["action"] == "repair":
         result["repair_file"] = str(folder / job["rounds"][-1]["file"])
     if result["action"] == "revise" and "error" in result["history"][-1]:
@@ -481,7 +503,14 @@ def check_holdout(job, folder, pages, result, paths):
     # including rejected ones. Exclude their bytes and displayed pixels.
     seen = {digest for digest, _ in pages.results.values()}
     pixels = {g["pixels"] for g in pages.guides.values() if g.get("pixels")}
-    control, skipped = [], []
+    known = []
+    def remember(path, label):
+        known.append((label, pages.guides[path].get("pattern"), pages.profiles[path]))
+    for index, name in enumerate(job["references"], 1):
+        remember(folder / name, {"reference":index})
+    for index, draft in enumerate(job["rounds"], 1):
+        remember(folder / draft["file"], {"round":index})
+    control, skipped, excluded = [], [], []
     for index, path in enumerate(paths, 1):
         source = path.resolve(strict=True)
         digest, vector = pages.read(source, job["paper"])
@@ -491,6 +520,11 @@ def check_holdout(job, folder, pages, result, paths):
         seen.add(digest)
         if signature:
             pixels.add(signature)
+        suspect = possible_copy(pages.guides[source].get("pattern"), pages.profiles[source], known)
+        if suspect:
+            excluded.append(dict(input_index=index, **suspect))
+            continue
+        remember(source, {"holdout":index})
         if vector is None:
             skipped.append(index)
         else:
@@ -499,6 +533,8 @@ def check_holdout(job, folder, pages, result, paths):
                   unmeasured=skipped, maximum=25, drafts=[],
                   note="只复算疏密。不能验证书写者身份、同页裁切或是否参与过出图。"
                        "不改变原分、选稿、缺项或达标状态。")
+    if excluded:
+        report["possible_copies"] = dict(excluded=excluded, note=COPY_NOTE)
     if len(control) < 5:
         report["missing"] = "可测留出页不足五张，不能给出独立疏密分。"
         return report
@@ -564,7 +600,8 @@ def process(args):
 
     job = load(folder)
     pages = PageData(collect=op == "rate" and args.checked and job["paper"] != "manual",
-                     focus="softness" in job.get("initial",{}))
+                     focus="softness" in job.get("initial",{}),
+                     patterns=op=="status" and bool(getattr(args,"holdout",None)))
     if op == "reject":
         reject_review(job, args.number, args.error, getattr(args, "readback", None))
         after = state(job, folder, pages)

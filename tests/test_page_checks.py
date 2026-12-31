@@ -293,6 +293,24 @@ class DiskFlow(unittest.TestCase):
         Image.fromarray(pixels).save(path,pnginfo=info)
         return path
 
+    def ruled(self, seed, scale=1, *, faint=0):
+        # Independent block patterns over the same printed form.
+        rng = np.random.default_rng(seed)
+        a = np.full((900,900),240,dtype=np.uint8)
+        a[:,65:67] = 110
+        for row,y in enumerate(range(75,856,60)):
+            a[y:y+2,35:-35] = 205 if row<faint else 100
+            if row==0:
+                continue
+            x = rng.integers(110,182)
+            while x < 760:
+                width = rng.integers(4,21)
+                a[y-rng.integers(21,38):y-5,x:x+width] = 19
+                x += width + rng.integers(4,23)
+        path = self.base/f"sample-{seed}-{scale}-{faint}.png"
+        Image.fromarray(np.repeat(np.repeat(a,scale,0),scale,1)).save(path)
+        return path
+
     def command(self, op, **options):
         kw=dict(command=op, folder=self.page, paper="ruled", reference=[self.ref],
                 limit=1, image=self.candidate, checked=True, error=None,
@@ -352,6 +370,104 @@ class DiskFlow(unittest.TestCase):
         self.assertEqual(info["unmeasured"],[1])
         self.assertEqual(info["drafts"],[])
         self.assertEqual(log.read_bytes(),snapshot)
+
+    def test_resized_copy_cannot_supply_a_fifth_reference(self):
+        refs=[self.ruled(i) for i in range(4)]
+        extra=self.ruled(2,2)
+        plan=self.command("start",reference=refs+[extra])
+        self.assertEqual((plan["references"],plan["usable_references"]),(4,4))
+        suspect,=plan["possible_copies"]["excluded"]
+        self.assertEqual((suspect["input_index"],suspect["matches"]),(5,3))
+        self.assertGreaterEqual(len(suspect["rows_pct"]),2)
+        self.assertEqual(session.load(self.page)["references"],[str(p.resolve()) for p in refs])
+        self.assertNotIn("pattern", (self.page/"review.json").read_text(encoding="utf8"))
+        result=self.command("rate",image=self.ruled(5))
+        self.assertNotIn("spacing",result["history"][0])
+        with patch.object(sys,"argv",["measure_page.py","--paper","ruled","--reference",
+                                      *map(str,refs),str(extra)]), redirect_stdout(io.StringIO()) as logs:
+            m.main()
+        self.assertIn("possible copy of ref-3",logs.getvalue())
+        self.assertIn("No score",logs.getvalue())
+
+    def test_deduplication_requires_recounting_before_estimation(self):
+        with self.assertRaisesRegex(ValueError,"第 2 页.*第 1 页.*重数划改"):
+            self.command("start",reference=[self.ruled(4),self.ruled(4,2)],
+                         sample_marks=3,written_lines=5)
+        self.assertFalse(self.page.exists())
+
+    def test_resized_copies_are_excluded_only_from_independent_evidence(self):
+        self.command("start",reference=[self.ruled(1)])
+        self.command("rate",image=self.ruled(2))
+        saved=(self.page/"review.json").read_bytes()
+        reserved=[self.ruled(3),self.ruled(2,2),self.ruled(3,2),self.ruled(1,2),
+                  self.ruled(4),self.ruled(5),self.ruled(6)]
+        short=self.command("status",holdout=reserved)["holdout"]
+        self.assertEqual(short["usable"],4)
+        self.assertEqual(short["unmeasured"],[])
+        self.assertIn("missing",short)
+        hints=short["possible_copies"]["excluded"]
+        self.assertEqual([(v["input_index"],v["matches"]) for v in hints],
+                         [(2,{"round":1}),(3,{"holdout":1}),(4,{"reference":1})])
+        full=self.command("status",holdout=reserved+[self.ruled(7)])["holdout"]
+        self.assertEqual(full["usable"],5)
+        self.assertIsNotNone(full["drafts"][0]["holdout"])
+        self.assertIsNone(full["drafts"][0]["primary"])
+        self.assertEqual((self.page/"review.json").read_bytes(),saved)
+
+    def test_faint_rule_locations_do_not_credit_unmeasured_lines(self):
+        page=self.ruled(20,faint=9)
+        n,base=m.measure(page,"ruled")
+        before=page.read_bytes()
+        guide={"check_faint":True}
+        details=[]
+        count,values=m.measure(page,"ruled",details,guide=guide)
+        self.assertEqual((n,count,len(details)),(4,4,4))
+        np.testing.assert_array_equal(values,base)
+        more=guide["faint_rules"]
+        self.assertEqual((more["standard_rows"],more["candidate_rows"]),(4,13))
+        self.assertEqual(len(more["extra_y_pct"]),9)
+        self.assertLess(max(more["extra_y_pct"]),68)
+        refs=[self.ruled(i) for i in range(5)]
+        self.assertNotIn("faint_rules",self.command("start",reference=refs))
+        result=self.command("rate",image=page)
+        first=result["history"][0]
+        self.assertEqual(first["faint_rules"]["extra_y_pct"],more["extra_y_pct"])
+        self.assertNotIn("spacing",first)
+        self.assertEqual(page.read_bytes(),before)
+
+    def test_faint_reference_is_reported_but_not_a_full_sample(self):
+        plan=self.command("start",reference=[self.ruled(0,faint=9),self.ruled(1)])
+        self.assertEqual(plan["usable_references"],1)
+        r,=plan["faint_rules"]["references"]
+        self.assertEqual((r["reference"],r["standard_rows"],r["candidate_rows"]),(1,4,13))
+        self.assertEqual(self.command("status")["faint_rules"],plan["faint_rules"])
+
+    def test_wholly_pale_paper_is_visual_only(self):
+        page=self.ruled(4,faint=14)
+        with self.assertRaises(ValueError):
+            m.measure(page,"ruled")
+        plan=self.command("start",reference=[page])
+        self.assertEqual(plan["usable_references"],0)
+        self.assertIn("missing",plan)
+        r,=plan["faint_rules"]["references"]
+        self.assertIsNone(r["standard_rows"])
+        self.assertEqual(r["candidate_rows"],13)
+        self.assertNotIn("median",plan)
+        self.assertNotIn("pattern",json.dumps(plan))
+
+    def test_weak_evidence_does_not_omit_pages(self):
+        field=np.full((10,10),.1,dtype=np.float32)
+        a=(1.,field)
+        lines=[(.2,np.ones((4,96))),(.5,np.ones((4,96)))]
+        known=[(1,a,lines)]
+        # Two local matches and a near-coincident whole form are both needed.
+        displaced=[dict(draft_y_pct=y,source_y_pct=y+3) for y in (20,50)]
+        with patch.object(m,"overlap_lines",return_value=displaced):
+            self.assertIsNone(m.possible_copy(a,lines,known))
+        with patch.object(m,"overlap_lines",side_effect=AssertionError("screen failed")):
+            self.assertIsNone(m.possible_copy(a,lines[:1],known))
+            self.assertIsNone(m.possible_copy((1.1,field),lines,known))
+            self.assertIsNone(m.possible_copy((1.,-field),lines,known))
 
     def test_older_page_does_not_accept_an_opaque_copy_of_an_original(self):
         saved=self.base/"copy.png"
