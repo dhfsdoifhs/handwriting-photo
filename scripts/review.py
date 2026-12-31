@@ -163,6 +163,26 @@ def crossing_note(previous, current, refs):
     return [label for label, flag in zip(labels, across) if flag]
 
 
+def near_tie(selected, history):
+    """Report a margin smaller than one visual point, without reranking."""
+    other = max((r for r in history if r["round"] != selected["round"]
+                 and "earned" in r and r["possible"] == selected["possible"]),
+                key=lambda r:r["earned"], default=None)
+    if other is None:
+        return None
+    margin = round(selected["earned"] - other["earned"], 4)
+    if not 0 <= margin < 1:
+        return None
+    delta = {key: round(value-other["parts"][key],2)
+             for key,value in selected["parts"].items()
+             if value is not None and other["parts"].get(key) is not None
+             and value != other["parts"][key]}
+    return dict(selected=selected["round"], alternate=other["round"], margin=margin,
+                possible=selected["possible"], delta=delta,
+                note="同页同分母，两稿相差不到一个目测分。列出选中稿减去另一稿的分项差，"
+                     "正数表示选中稿较高。总分和分项分别取舍小数。先复看差异，不据此加分或改选。")
+
+
 def review(job, folder, reader=None):
     require("pending" not in job, "有纸样或重合行未核对，请用 session.py status 查看")
     reader = reader or inspect_file
@@ -282,6 +302,10 @@ def review(job, folder, reader=None):
         out.update(action="insufficient_evidence")
     else:
         out.update(action="revise", **focus)
+    if best and out["action"] in {"pass", "keep_best", "insufficient_evidence"}:
+        comparison = near_tie(best[1], history)
+        if comparison:
+            out["near_tie"] = comparison
     if best and best[1]["possible"] < 100:
         out["missing"] = "证据不全，仅报告已评项目，不折算百分比。"
     if best and stale:

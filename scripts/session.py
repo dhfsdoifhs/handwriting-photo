@@ -448,6 +448,9 @@ def page_state(job, folder, pages):
         add_diagnostics(result, job, pages, folder)
         best = job["rounds"][result["best"]-1]
         result["best_file"] = str(folder / best["file"])
+        if "near_tie" in result:
+            other = job["rounds"][result["near_tie"]["alternate"]-1]
+            result["near_tie"]["alternate_file"] = str(folder / other["file"])
         selected = result["history"][result["best"]-1]
         if result["action"] == "revise" and "paper_guide" in selected and "verification_note" not in best:
             initial = job.get("initial", {})
@@ -599,8 +602,11 @@ def process(args):
         require(dst.suffix.lower() == src.suffix, "请沿用选中稿文件扩展名 " + src.suffix)
         sha = job["rounds"][before["best"]-1]["sha256"]
         snapshot(src, dst, sha)
-        return dict(action=action, selected=before["best"], rounds=len(job["rounds"]),
-                    output=str(dst), sha256=sha, score=before["history"][before["best"]-1])
+        exported = dict(action=action, selected=before["best"], rounds=len(job["rounds"]),
+                        output=str(dst), sha256=sha, score=before["history"][before["best"]-1])
+        if "near_tie" in before:
+            exported["near_tie"] = before["near_tie"]
+        return exported
 
     obs = review_input(args, job)
     if op == "recheck":

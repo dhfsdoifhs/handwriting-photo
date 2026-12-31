@@ -107,6 +107,31 @@ class ReviewPolicy(unittest.TestCase):
         with patch.object(review, "inspect_file", side_effect=inspect):
             return review.review(job, Path())
 
+    def test_close_scores_only_compare_valid_like_for_like_finals(self):
+        a=graded("a",6)
+        b=graded("b",7)
+        self.assertNotIn("near_tie",self.evaluate([a,b],limit=2))
+        b["visual"][0][0]+=1
+        self.assertNotIn("near_tie",self.evaluate([a,b]))
+        result=self.evaluate([a,b],limit=2)
+        self.assertEqual(result["near_tie"]["delta"],{})
+        self.assertEqual(result["best"],1)
+        b["recheck"]=dict(checks=[True,True,False],error="bad mark")
+        self.assertNotIn("near_tie",self.evaluate([a,b],limit=2))
+        self.assertNotIn("near_tie",self.evaluate([graded("c"),graded("d")],limit=2))
+
+    def test_small_margin_shows_offsets_without_altering_ranking(self):
+        best=dict(round=4,possible=85,earned=72.08,parts={"墨":8,"布局":12,"改笔":None})
+        peer=dict(round=1,possible=85,earned=71.92,parts={"墨":9,"布局":11,"改笔":None})
+        others=[dict(round=2,error="wrong"),dict(round=3,possible=60,earned=60)]
+        history=[peer,*others,best]
+        before=copy.deepcopy(history)
+        result=review.near_tie(best,history)
+        self.assertEqual((result["alternate"],result["margin"]),(1,.16))
+        self.assertEqual(result["delta"],{"墨":-1,"布局":1})
+        self.assertEqual(history,before)
+        self.assertIsNone(review.near_tie(best,[dict(peer,possible=100),*others,best]))
+
     def test_recheck_must_pass_and_uses_group_minima(self):
         page = graded("page", 5)
         self.assertEqual(self.evaluate([page], limit=1)["action"], "recheck")

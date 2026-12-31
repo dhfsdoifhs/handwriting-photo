@@ -55,13 +55,22 @@ def script_checks(body):
             checks.append("上下标")
         if re.search(r"⁻[⁰¹²³⁴⁵⁶⁷⁸⁹ⁿ]", line):
             checks.append("上标负号")
+        if re.search(r"2[zZ]|[zZ]2|1[lI]|[lI]1|0[oO]|[oO]0|5[sS]|[sS]5", line):
+            checks.append("易混的数字和字母")
+        if re.search(r"(?<![a-zA-Z0-9_])[a-zA-Z]_(?:[a-zA-Z0-9](?![a-zA-Z0-9_])|\{[a-zA-Z0-9]+\})", line):
+            checks.append("右下标")
+        if re.search(r"(?<![a-zA-Z0-9])[a-zA-Z](?:[′″]|'{1,2}(?=\s*(?:[=()＋+−*/-]|$)))", line):
+            checks.append("导数撇")
         if checks and re.search(r"[/⁄∕]", line):
             checks.append("分数线")
         if checks:
             rows.append(dict(target_line=number, inspect=checks))
     if rows:
-        return dict(rows=rows[:6], total=len(rows),
-                    note="按底稿行号回看对应算式，下标、上标与斜分数线分开辨认。"
+        # Repeated subscripts early on a page must not hide a later negative exponent.
+        priority = {"上下标", "上标负号", "易混的数字和字母"}
+        keep = sorted(rows, key=lambda r: (priority.isdisjoint(r["inspect"]), -len(r["inspect"])))[:6]
+        return dict(rows=sorted(keep,key=lambda r:r["target_line"]), total=len(rows),
+                    note="按底稿行号回看对应算式，辨清上下标、分数线、撇和形近字符。"
                          "先独立读图，再核对。仅提示易错处，不能确认图上有这些笔画。")
     return None
 

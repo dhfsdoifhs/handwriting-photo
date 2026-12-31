@@ -71,6 +71,24 @@ class ReferenceChecks(unittest.TestCase):
                     self.assertEqual(result["lines"], 5)
                     self.assertAlmostEqual(result["deg"], degrees, delta=3.)
 
+    def test_formula_cues_include_letter_subscripts_primes_and_lookalikes(self):
+        body = "x_a=y_{b}\n\nh′(x)=2z\nf'(x)=5s\n1l+0O=0\nwe'll use file_name"
+        report = pc.script_checks(body)
+        self.assertEqual([r["target_line"] for r in report["rows"]],[1,3,4,5])
+        self.assertEqual(report["rows"][0]["inspect"],["右下标"])
+        self.assertEqual(set(report["rows"][1]["inspect"]),{"导数撇","易混的数字和字母"})
+        self.assertEqual(report["rows"][1]["inspect"],report["rows"][2]["inspect"])
+        self.assertNotIn("2z", str(report))
+        self.assertIsNone(pc.script_checks("don't, we're here\nfile_name\nfoo_x"))
+        self.assertTrue(pc.transcript_errors("2z","22"))
+        self.assertTrue(pc.transcript_errors("f′(x)","f(x)"))
+
+    def test_many_subscripts_do_not_hide_a_late_negative_exponent(self):
+        report = pc.script_checks("u_a=v_b\n"*9+"\ng(t)=e⁻²ᵗ")
+        self.assertEqual(report["total"],10)
+        self.assertEqual(len(report["rows"]),6)
+        self.assertEqual(report["rows"][-1],dict(target_line=11,inspect=["上标负号"]))
+
     def test_unstable_or_short_stems_are_silent(self):
         self.assertIsNone(m.stem_curve(np.ones((12, 3), bool), 22))
         self.assertIsNone(m.stem_curve(np.zeros((120, 200), bool), 75))
@@ -510,6 +528,23 @@ class DiskFlow(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.command("rate",image=self.pic("same draft",2))
         self.assertEqual(len(self.command("status")["history"]),1)
+
+    def test_equal_scores_keep_one_export_and_both_records(self):
+        self.command("start",target=self.target,marks=0,limit=2)
+        second=self.pic("second",9)
+        self.command("rate",readback=self.readback,seen_marks=0)
+        result=self.command("rate",image=second,readback=self.readback,seen_marks=0)
+        log=self.page/"review.json"
+        prev=log.read_bytes()
+        pair=self.command("status")["near_tie"]
+        self.assertEqual(pair,result["near_tie"])
+        self.assertEqual((pair["selected"],pair["alternate"],pair["margin"]),(1,2,0))
+        self.assertEqual(Path(pair["alternate_file"]).read_bytes(),second.read_bytes())
+        out=self.command("finish")
+        self.assertEqual(out["near_tie"],pair)
+        self.assertEqual(Path(out["output"]).read_bytes(),self.candidate.read_bytes())
+        self.assertEqual(prev,log.read_bytes())
+        self.assertNotIn("near_tie",self.command("reject",number=2,error="旧文字未擦掉"))
 
     def test_manual_dedup_and_focus_remain_available_without_spacing(self):
         duplicate=self.pic("metadata changed",1)
