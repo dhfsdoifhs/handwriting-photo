@@ -118,9 +118,71 @@ class RuleChecks(unittest.TestCase):
             guide={}
             list(m.ruled_rows(data,True,guide))
             self.assertEqual(guide["double_borders"],expected)
+            self.assertEqual("grid_pct" in guide,top and bottom)
             self.assertEqual(guide["checked_intervals"],11)
             self.assertAlmostEqual(guide["dot_from_base"],.66,delta=.04)
             np.testing.assert_array_equal(data,orig)
+
+    def test_printed_slots_and_paragraph_break_are_separate(self):
+        plan=session.layout_guide([.07,.5],.65,1,20,90,5)
+        plan.update(template_rules=17,double_borders=["top","bottom"])
+        self.assertEqual(plan["capacity"],11)
+        ys=list(range(20,91,7))
+        page=dict(grid_pct=ys,written_pct=[20,27,41,48])
+        target="1\n2\n   \n3\n4\n"
+        self.assertIsNone(pc.grid_check(plan,page,target))
+        more=pc.grid_check(plan,dict(page,grid_pct=ys+[97]),target)
+        self.assertEqual((more["planned"],more["observed"]),(11,12))
+        self.assertNotIn("ink_on_breaks",more)
+        page["written_pct"]=[20,27,34,41]
+        shifted=pc.grid_check(plan,page,target)
+        self.assertEqual(shifted["ink_on_breaks"],[dict(slot=3,y_pct=34)])
+        self.assertEqual(shifted["observed"],11)
+        # Ignore reflow, uncertain rulings and a short stroke in isolation.
+        self.assertIsNone(pc.grid_check(plan,page,"1\n\n2\n3"))
+        self.assertIsNone(pc.grid_check(plan,page))
+        self.assertIsNone(pc.grid_check(plan,dict(page,warning="ink"),target))
+        self.assertIsNone(pc.grid_check(plan,dict(page,grid_pct=[]),target))
+        self.assertIsNone(pc.grid_check(dict(plan,pages=2),page,target))
+        self.assertIsNone(pc.grid_check(dict(plan,double_borders=["top"]),page,target))
+        self.assertIsNone(pc.grid_check(plan,dict(page,written_pct=[20,27],sparse_rows_pct=[34]),target))
+
+    def test_split_or_missing_interval_cannot_confirm_capacity(self):
+        data=sheet()
+        edges,lines,pitch=m.locate(data)
+        for bad in (np.delete(lines,4,axis=0),np.insert(lines,4,lines[3]+30,axis=0)):
+            guide={}
+            list(m.ruled_rows(data,True,guide,located=(edges,bad,pitch)))
+            self.assertIn("dot_from_base",guide)
+            self.assertEqual(guide["double_borders"],["top","bottom"])
+            self.assertNotIn("grid_pct",guide)
+
+    def test_ink_on_break_is_a_cue_only(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base=Path(temp)
+            ref,draft,txt=base/"ref.png",base/"draft.png",base/"body.txt"
+            txt.write_text("1\n2\n\n3\n4\n",encoding="utf8")
+            seen=base/"readback.txt"
+            seen.write_text("1\n2\n3\n4\n",encoding="utf8")
+            data=sheet()
+            Image.fromarray(np.where(data,25,235).astype(np.uint8)).save(ref)
+            for y in range(190,371,60):
+                for x in range(130,605,30):
+                    data[y-30:y-6,x:x+14]=True
+            Image.fromarray(np.where(data,25,235).astype(np.uint8)).save(draft)
+            def call(op):
+                return session.process(SimpleNamespace(command=op,folder=base/"page",image=draft,
+                    limit=1,paper="dotted",reference=[ref],template=ref,lines=5,aspect=1,
+                    target=txt,readback=seen,checked=True,error=None,scores=["77643","444","xxx","43"],
+                    notes=["check"]*4,output=base/"out.png"))
+            self.assertEqual(call("start")["action"],"generate")
+            result=call("rate")
+            self.assertEqual(result["action"],"keep_best")
+            one,=result["history"]
+            self.assertEqual(one["grid_check"]["ink_on_breaks"][0]["slot"],3)
+            self.assertTrue(one["transcript_match"])
+            self.assertNotIn("paper_review",one)
+            self.assertEqual(call("status")["history"],result["history"])
 
     def test_no_spacing_when_dotted_print_unconfirmed(self):
         data=sheet(dots=False)

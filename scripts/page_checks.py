@@ -151,6 +151,34 @@ def paper_checks(initial, guide):
     return questions
 
 
+def grid_check(layout, guide, text=""):
+    """Distinguish a change in printed capacity from ink on a planned break.
+    No assumption that prose must wrap the same way as the input file.
+    """
+    ys=guide.get("grid_pct")
+    if (not layout or not ys or "warning" in guide or not layout.get("template_rules")
+            or not layout.get("first_pairs_pct") or layout.get("pages")!=1
+            or not {"top","bottom"} <= set(layout.get("double_borders",[]))):
+        return None
+    # A square reframe can have a different capacity from the portrait original.
+    slots=layout["capacity"]
+    rows=text.strip().splitlines()
+    breaks=[]
+    if rows and abs(layout["first_pct"]+(len(rows)-1)*layout["pitch_pct"]
+                    -layout["last_written_pct"]) < .15*layout["pitch_pct"]:
+        written=set(guide.get("written_pct",[]))
+        breaks=[dict(slot=i, y_pct=y) for i,(line,y) in enumerate(zip(rows,ys),1)
+                if not line.strip() and y in written]
+    if len(ys)==slots and not breaks:
+        return None
+    result=dict(planned=slots, observed=len(ys))
+    if breaks:
+        result["ink_on_breaks"]=breaks
+    result["note"]=("从页眉下第一格起数。先对照整页格数，再看计划空行上是否写了字。"
+                    "排除透视、分式、穿线和主动换行。只提示复看，不计分。")
+    return result
+
+
 def focus_check(reference, observed):
     """Compare only locations where both pages have enough dark edges."""
     if not observed:

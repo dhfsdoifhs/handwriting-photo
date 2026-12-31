@@ -13,7 +13,7 @@ from PIL import Image
 
 from measure_page import PAPERS, measure, overlap_lines, plan, possible_copy, spacing
 from review import check_applicability, inspect_file, require, review, visual
-from page_checks import (add_diagnostics, dotted_sheet, effective_lines, examples, mark_plan, paper_checks,
+from page_checks import (add_diagnostics, dotted_sheet, effective_lines, examples, grid_check, mark_plan, paper_checks,
                          mark_counts, run_width, softness_reference, read_text,
                          script_checks, strike_checks, transcript_errors, transcript_key, unruled_comparison)
 
@@ -451,6 +451,10 @@ def page_state(job, folder, pages):
         guide = pages.guides[folder / draft["file"]]
         if job["paper"] == "dotted":
             questions = paper_checks(job.get("initial", {}), guide)
+            grid=grid_check(job.get("initial",{}).get("layout"), guide,
+                            job.get("target",{}).get("text",""))
+            if grid:
+                record["grid_check"]=grid
             if questions:
                 record["paper_review"] = questions
                 if "verification_note" in draft:

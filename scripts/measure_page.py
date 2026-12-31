@@ -226,6 +226,11 @@ def ruled_rows(ink,dotted,guide=None,located=None):
         guide["checked_intervals"] = len(histograms)
         if dot is not None:
             guide["dot_from_base"] = dot
+            # A full grid needs both printed edges and no split/missing
+            # intervals. A count of usable text rows cannot tell us this.
+            if ({"top","bottom"} <= set(borders) and len(bands)==len(lines)-1
+                    and all(abs(step/p-1)<.18 for _,step,_,_ in bands)):
+                guide["grid_pct"] = [round(100*base/ink.shape[0],2) for base,_,_,_ in bands]
     # Retain the standard mask for small fluctuations in the detected peak.
     offset = dot if dot is not None and abs(dot-.66)>.07 else .66
     for base,pitch,yy,ref in bands:
