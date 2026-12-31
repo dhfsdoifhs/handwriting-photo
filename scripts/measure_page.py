@@ -234,6 +234,11 @@ def ruled_rows(ink,dotted,guide=None,located=None):
         select=(rel>.045)&(rel<.91)
         if dotted: select &= abs(rel-offset)>.050
         mask = region & select
+        # If locate() followed the upper of two header rules, a sliver of
+        # the other can combine with the dots to mimic hundreds of gaps.
+        if (dotted and "top" in borders and base == float(np.median(lines[1]))
+                and (mask & (rel>=.84)).any(axis=0).mean() >= .8):
+            mask &= rel < .84
         # A second solid at the foot and a displaced dot row can look like a
         # full line of tall ink. Keep all real writing on the last double rule.
         if (dotted and dot is not None and "bottom" in borders
@@ -448,7 +453,15 @@ def measure(path,paper,details=None,profiles=None,guide=None):
                 panels.setdefault(center,[]).append((pitch,body,stroke_ratio(mask,pitch),
                     (end-start)/pitch,gaps/pitch,x[0]+start[0],x[0]+end[-1]))
         local=gaps[(gaps>=.018*pitch)&(gaps<(.28 if plain else .45)*pitch)]
-        if len(local)<(1 if plain else 3): continue
+        if len(local)<(1 if plain else 3):
+            # A short fraction may leave only one or two gaps. Flag the
+            # baseline for visual inspection without admitting a spacing row.
+            if not plain and guide is not None and len(local)>0:
+                core = mask & (rel>.15) & (rel<.54)
+                if (np.count_nonzero(core.sum(0)>=max(2,.029*pitch)) >= .30*pitch
+                        and np.percentile(marks,97)-np.percentile(marks,3) >= .22):
+                    guide.setdefault("sparse_rows_pct", []).append(round(100*float(center)/ink.shape[0],2))
+            continue
         height=float(np.percentile(marks,97)-np.percentile(marks,3))
         if height<.22: continue
         groups.setdefault(center,[]).append((pitch,height,local,active.sum()))

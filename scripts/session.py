@@ -33,13 +33,13 @@ NEXT = {
 DELIVER = {"pass", "keep_best", "insufficient_evidence"}
 
 
-def compare_readback(job, path):
+def read_transcription(job, path):
     require("target" in job, "本页没有 --target，无法核对 --readback")
     require(path is not None, "本页已锁定底稿，需另存本稿读回文字并提供 --readback")
     source = Path(job["target"]["source"])
     require(path.resolve() != source and not (source.is_file() and path.samefile(source)),
             "请独立看图读回，不可将底稿文件用作读回")
-    return transcript_errors(job["target"]["text"], read_text(path))
+    return read_text(path)
 
 
 def reject_review(job, number, error, readback=None):
@@ -53,7 +53,7 @@ def reject_review(job, number, error, readback=None):
     record = dict(file=old["file"], sha256=old["sha256"], checks=[False]*3,
                   error=error.strip(), prior_review=old)
     if readback is not None:
-        differences = compare_readback(job, readback)
+        differences = transcript_errors(job["target"]["text"], read_transcription(job, readback))
         require(differences, "新读回与底稿一致。确认非文字错误时只用 --error 说明位置")
         record.update(transcript_match=False, error="。".join([error.strip(), *differences]))
     job["rounds"][number-1] = record
@@ -68,10 +68,13 @@ def review_input(args, job):
         return observation(args)
     issues, evidence = [], {}
     if "target" in job:
-        issues.extend(compare_readback(job, path))
-        evidence["transcript_match"] = not issues
+        expected = job["target"]["text"]
+        observed = read_transcription(job, path)
+        differences = transcript_errors(expected, observed)
+        evidence["transcript_match"] = not differences
     else:
         require(path is None, "本页没有 --target，无法核对 --readback")
+        differences = []
     if "marks" in job:
         require(type(count) is int and count >= 0, "本页需用 --seen-marks 报告目视核实的改笔处数")
         evidence["seen_marks"] = count
@@ -84,6 +87,14 @@ def review_input(args, job):
                 issues.append(f"数字/汉字/符号划改要求 {job['mark_mix']}，实际读到 {mix}")
     else:
         require(count is None, "未指定 --marks 时不需要 --seen-marks")
+    # Word and number boundaries can be significant. Never auto-accept a
+    # mismatch. Allow another look only when there are no other issues.
+    if (differences and not issues and
+            transcript_key(expected).replace(" ", "") == transcript_key(observed).replace(" ", "")):
+        raise ValueError("读回仅有空格差异，本次未登记。请重看原图中的字母、数字或单位边界。"
+                         "若为转录问题，独立重读后再提交同一稿。若原图有误或仍无法确认，"
+                         "用 --error 记录位置。差异见 " + "。".join(differences))
+    issues = differences + issues
     if issues:
         return dict(checks=[False, False, False], error="。".join(issues), **evidence)
     obs = observation(args)

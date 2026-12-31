@@ -241,6 +241,11 @@ def layout_check(layout, guide):
     first, last = min(guide["written_pct"]), max(guide["written_pct"])
     result = dict(first_observed=first, last_observed=last,
                   planned=[layout["first_pct"],layout["last_written_pct"]])
+    edges = [y for y in guide.get("sparse_rows_pct", []) if y < first or y > last]
+    if edges:
+        result["edge_candidates_pct"] = edges
+        result["edge_note"] = ("可测行范围外还有墨迹，按距图顶百分比核对短式、题号或划改。"
+                               "空隙不足，不计疏密。请目视确定真正的首末行。")
     if "print_only_footer_pct" in guide:
         result["print_only_footer_pct"] = guide["print_only_footer_pct"]
         result["footer_note"] = "末格只检测到印刷线附近的墨迹，未计入疏密。请目视核实该格是否有字。"

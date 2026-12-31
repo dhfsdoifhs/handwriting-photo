@@ -31,6 +31,56 @@ def sheet(top=True, bottom=True, dots=True, extra=1):
 
 
 class RuleChecks(unittest.TestCase):
+    def test_upper_header_does_not_turn_print_into_word_gaps(self):
+        data=sheet()
+        data[157:181,300:320]=True
+        original=data.copy()
+        edges=np.linspace(103,796,33).astype(int)
+        fixed=(edges,[np.full(32,y) for y in [125,*range(190,791,60)]],60)
+        guide={}
+        _,_,(ink,_)=next(m.ruled_rows(data,True,guide,fixed))
+        self.assertIn("top",guide["double_borders"])
+        active=ink.sum(0)>=2
+        self.assertEqual(active.sum(),20)
+        self.assertTrue(active[197:217].all())
+        np.testing.assert_array_equal(data,original)
+
+    def test_short_outer_expressions_are_observations_only(self):
+        data=sheet()
+        for y in range(250,670,60):
+            data[y-34:y-7,210:450:16]=True
+            data[y-34:y-7,211:451:16]=True
+            data[y-34:y-7,212:452:16]=True
+        def read(ink):
+            with tempfile.TemporaryDirectory() as tmp:
+                path=Path(tmp)/"sample.png"
+                Image.fromarray(np.where(ink,10,240).astype(np.uint8)).save(path)
+                g={}
+                n,metrics=m.measure(path,"dotted",[],guide=g)
+                return n,metrics,g
+        n,metrics,base=read(data)
+        self.assertNotIn("sparse_rows_pct",base)
+        for y in (190,730):
+            for x in (340,364,388):
+                data[y-34:y-7,x:x+17]=True
+        n2,metrics2,guide=read(data)
+        self.assertEqual(n,n2)
+        np.testing.assert_array_equal(metrics,metrics2)
+        self.assertEqual(base["written_pct"],guide["written_pct"])
+        placement=pc.layout_check(dict(first_pct=21,last_written_pct=81,pitch_pct=6),guide)
+        self.assertEqual(len(placement["edge_candidates_pct"]),2)
+        np.testing.assert_allclose(placement["edge_candidates_pct"],[21.1,81.1],atol=.25)
+        self.assertIn("不计疏密",placement["edge_note"])
+
+    def test_short_row_hints_require_outer_ink_and_a_valid_grid(self):
+        layout=dict(first_pct=20,last_written_pct=78,pitch_pct=6)
+        guide=dict(written_pct=[20,26,32,78],sparse_rows_pct=[26,44])
+        self.assertNotIn("edge_candidates_pct",pc.layout_check(layout,guide))
+        guide["sparse_rows_pct"].extend([14,84])
+        self.assertEqual(pc.layout_check(layout,guide)["edge_candidates_pct"],[14,84])
+        self.assertIsNone(pc.layout_check(layout,dict(guide,warning="check")))
+        self.assertIsNone(pc.layout_check(layout,dict(guide,written_pct=[])))
+
     def test_blank_double_footer_does_not_become_a_line_of_writing(self):
         data=sheet(bottom=False)
         data[784:786,50:-50]=True

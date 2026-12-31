@@ -432,6 +432,54 @@ class DiskFlow(unittest.TestCase):
         self.assertEqual(state["best"],2)
         self.assertEqual(self.command("finish")["score"]["seen_mix"],[1,1,1])
 
+    def test_space_review_never_consumes_or_accepts_a_draft(self):
+        self.command("start",target=self.target,marks=0)
+        self.readback.write_text("3. 解 x₁=−2.5m",encoding="utf8")
+        log=self.page/"review.json"
+        previous=log.read_bytes()
+        for _ in range(2):
+            with self.assertRaisesRegex(ValueError, "仅有空格差异"):
+                self.command("rate",readback=self.readback,seen_marks=0)
+            self.assertEqual(previous,log.read_bytes())
+            self.assertFalse(list(self.page.glob("draft-*")))
+        with self.assertRaises(ValueError):
+            self.command("finish")
+        self.readback.write_text("3.解x₁=−2.5 m",encoding="utf8")
+        r=self.command("rate",readback=self.readback,seen_marks=0)
+        self.assertEqual(len(r["history"]),1)
+        self.assertTrue(r["history"][0]["transcript_match"])
+        self.assertEqual(self.command("finish")["selected"],1)
+
+    def test_space_review_can_confirm_an_actual_error(self):
+        self.target.write_text("ab cd 1 23",encoding="utf8")
+        self.command("start",target=self.target)
+        for text in ["abcd 1 23","ab cd 12 3","a b cd 1 23"]:
+            self.readback.write_text(text,encoding="utf8")
+            with self.assertRaisesRegex(ValueError, "仅有空格差异"):
+                self.command("rate",readback=self.readback)
+        state=self.command("rate",checked=False,error="第一行把一个词拆为两个词",
+                           notes=None,scores=None)
+        self.assertEqual(state["action"],"no_valid_draft")
+        self.assertNotIn("earned",state["history"][0])
+
+    def test_mark_mismatch_takes_precedence_over_space_review(self):
+        self.command("start",target=self.target,marks="1/1/1",limit=2)
+        self.readback.write_text("3.解x₁=−2.5m",encoding="utf8")
+        for i,mix in enumerate(["0/1/1","1/2/0"]):
+            state=self.command("rate",readback=self.readback,seen_marks=mix,
+                               image=self.pic("new"+str(i),i+5))
+            row=state["history"][-1]
+            self.assertFalse(row["transcript_match"])
+            self.assertIn("符号",row["error"])
+            self.assertNotIn("earned",row)
+
+    def test_only_spaces_can_trigger_a_reread(self):
+        self.command("start",target=self.target,marks=0)
+        self.readback.write_text("3.解x₁=2.5m",encoding="utf8")
+        state=self.command("rate",readback=self.readback,seen_marks=0)
+        self.assertEqual(state["action"],"no_valid_draft")
+        self.assertIn("−",state["history"][0]["error"])
+
     def test_wrong_text_blocked_then_copy_verified(self):
         self.command("start",target=self.target,marks=0,limit=2)
         self.target.write_text("changed source file",encoding="utf8")
