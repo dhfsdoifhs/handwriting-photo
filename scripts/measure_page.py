@@ -471,7 +471,7 @@ def faint_locations(data, ink, located, standard):
             return None
     more = []
     try:
-        _measure_ink(ink,'ruled',more,None,None,levels)
+        _measure_ink(ink,'ruled',more,None,None,levels,screen_lines=True)
     except (ValueError, IndexError):
         return None
     if len(more)<max(5,len(standard)+2):
@@ -512,7 +512,18 @@ def measure(path,paper,details=None,profiles=None,guide=None):
     return _measure_ink(ink,paper,details,profiles,guide,None)
 
 
-def _measure_ink(ink,paper,details,profiles,guide,located):
+def thin_rule_fragment(mask, pitch, start, end):
+    """A broken box or graph axis can span several gaps at a slant.
+    Check column thickness as well as length so a line of writing inside a
+    box is still available for visual inspection.
+    """
+    if not len(start) or np.max(end-start)<=1.2*pitch:
+        return False
+    counts=mask.sum(axis=0)
+    return bool(counts.any() and np.percentile(counts[counts>0],90)<.11*pitch)
+
+
+def _measure_ink(ink,paper,details,profiles,guide,located,*,screen_lines=False):
     plain=paper in PLAIN_PAPERS
     left = int(.115*ink.shape[1])  # same sampling strip as locate()
     groups,panels,stems={},{},{}
@@ -537,6 +548,8 @@ def _measure_ink(ink,paper,details,profiles,guide,located):
         active=mask.sum(0)>=max(2,.029*pitch)
         if active.mean()<.06: continue
         start,end=runs(active)
+        if screen_lines and thin_rule_fragment(mask,pitch,start,end):
+            continue
         gaps=start[1:]-end[:-1]
         if plain and guide is not None and active.mean()>=.08:
             body=float(np.percentile(marks,97)-np.percentile(marks,3))

@@ -202,6 +202,32 @@ class ReferenceChecks(unittest.TestCase):
         self.assertIsNone(pc.focus_repair(pc.focus_check(source,[.45,.19,.35]),1))
         self.assertIn("减少柔化",pc.focus_repair(pc.focus_check(source,[.12,.12,.12]),2))
 
+    def test_focus_does_not_replace_the_main_edit(self):
+        folder=Path("page")
+        pages=SimpleNamespace(guides={folder/"shot":{"edge":[.5,.49,.51]}})
+        draft=dict(file="shot",visual=[[],[],[],[4,3]],notes=["","","","too sharp"])
+        job=dict(initial={"softness":[.3,.31,.3]},rounds=[draft])
+        for kind in ("疏密","字形","布局","改笔","成像"):
+            with self.subTest(kind=kind):
+                info=dict(action="revise",best=1,category=kind,change="original",
+                          history=[{}],evidence="primary")
+                if kind=="疏密":
+                    info.update(metric="gap_fraction",band=[.1,.2],observed=.37)
+                original=info.copy()
+                pc.add_diagnostics(info,job,pages,folder)
+                if kind=="成像":
+                    self.assertIn("偏锐",info["change"])
+                    self.assertNotIn("deferred",info["focus"])
+                    self.assertEqual(info["evidence"],"primary")
+                else:
+                    self.assertIn("deferred",info.pop("focus"))
+                    self.assertEqual(info,original)
+        for action,stale in (("revise",1),("recheck",0),("keep_best",0)):
+            info=dict(action=action,best=1,stale=stale,category="疏密",history=[{}])
+            pc.add_diagnostics(info,job,pages,folder)
+            self.assertNotIn("deferred",info["focus"])
+            self.assertNotIn("change",info)
+
     def test_unicode_nfc_and_visual_layout(self):
         self.assertFalse(pc.transcript_errors("记：e\u0301\nA + 2", "记：é A+2"))
         self.assertFalse(pc.transcript_errors("甲，乙 (3)f=1", "甲，\n乙(3) f = 1"))
@@ -434,6 +460,40 @@ class DiskFlow(unittest.TestCase):
         self.assertEqual(first["faint_rules"]["extra_y_pct"],more["extra_y_pct"])
         self.assertNotIn("spacing",first)
         self.assertEqual(page.read_bytes(),before)
+
+    def test_supplemental_rows_reject_thin_edges_but_keep_surrounding_text(self):
+        page=self.ruled(23,faint=14)
+        with Image.open(page) as im:
+            a=np.array(im)
+        # Several slanted pieces form a wide, shallow trace, with three
+        # apparent gaps and enough vertical extent to resemble handwriting.
+        a[320:373,90:805]=240
+        for i in range(5):
+            x=128+94*i
+            y=337+i*5
+            a[y:y+3,x:x+82]=28
+        a[419:422,135:450]=22  # an edge inside a band with actual writing
+        mask=m.ink_mask(a,"ruled")
+        dark=m.locate(a<215)
+        raw=[]
+        m._measure_ink(mask,"ruled",raw,None,None,dark)
+        self.assertEqual(len(raw),13)
+        cue=m.faint_locations(a,mask,None,[])
+        self.assertEqual(cue["candidate_rows"],12)
+        self.assertFalse(any(36<y<41 for y in cue["extra_y_pct"]))
+        self.assertTrue(any(44<y<48 for y in cue["extra_y_pct"]))
+
+    def test_thin_edge_requires_a_long_run_and_few_deep_columns(self):
+        a=np.zeros((45,240),bool)
+        def edge():
+            return m.thin_rule_fragment(a,60,*m.runs(a.sum(0)>=2))
+        self.assertFalse(edge())
+        a[5:8,4:49]=True
+        self.assertFalse(edge())
+        a[5:8,45:150]=True
+        self.assertTrue(edge())
+        a[8:32,15:150:4]=True
+        self.assertFalse(edge())
 
     def test_faint_reference_is_reported_but_not_a_full_sample(self):
         plan=self.command("start",reference=[self.ruled(0,faint=9),self.ruled(1)])

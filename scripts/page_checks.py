@@ -370,11 +370,13 @@ def add_diagnostics(result, job, pages, folder):
     if photo and "softness" in initial:
         result["focus"] = photo
         change = focus_repair(photo, best["visual"][3][1])
-        if change and result["action"]=="revise" and not result.get("stale") and result.get("category")!="改笔":
-            result.pop("metric", None)
-            result.pop("band", None)
-            result.pop("observed", None)
-            result.update(category="成像", evidence=best["notes"][3], change=change)
+        if change and result["action"]=="revise" and not result.get("stale"):
+            # Edge contrast is a diagnostic, not an alternative ranking of
+            # losses. Softening before a shape/spacing edit can bury mistakes.
+            if result.get("category")=="成像":
+                result["change"] = change
+            else:
+                photo["deferred"] = "本稿先修所列主项，下一稿再对照原样检查清晰度。"
     layout = layout_check(initial.get("layout"),guide)
     if layout:
         result["placement"] = layout
