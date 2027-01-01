@@ -514,6 +514,30 @@ class DiskFlow(unittest.TestCase):
             self.assertNotIn("faint_rules",info)
             self.assertEqual(before,light.read_bytes())
 
+    def test_light_grid_marks_the_actual_ink_on_a_bent_page(self):
+        # The first quarter of the sheet is twelve pixels higher at the fold.
+        points=np.linspace(100,800,33).astype(int)
+        lines=np.tile(np.arange(75,856,60)[:,None],(1,32))
+        lines[:,:8]-=12
+        levels=points,lines,60
+        sample=np.full((900,900),240,dtype=np.uint8)
+        for y in range(75,856,60):
+            sample[y:y+2,280:810]=205
+            sample[y-12:y-10,90:280]=205
+            if y>75:
+                for x in range(120,240,14):
+                    sample[y-42:y-18,x:x+8]=45
+        file=self.base/"bent.png"
+        Image.fromarray(sample).save(file)
+        with patch.object(m,"locate",return_value=levels):
+            guide={}
+            n,metrics=m.measure(file,"ruled-light",guide=guide)
+            np.testing.assert_array_equal(m.measure(file,"ruled-light")[1],metrics)
+        grid=guide["light_grid"]
+        self.assertEqual(n,13)
+        self.assertEqual(grid["ink_y_pct"],[round((y-30.5)/9,2) for y in range(135,856,60)])
+        self.assertEqual(grid["measured_y_pct"],[round((y-18.5)/9,2) for y in range(135,856,60)])
+
     def test_light_set_stays_locked_for_reference_draft_and_holdout(self):
         refs=[self.ruled(i,faint=14) for i in range(5)]
         clone=self.ruled(2,scale=2,faint=14)
@@ -604,6 +628,7 @@ class DiskFlow(unittest.TestCase):
         n,values=m.measure(path,"ruled-light",rows,guide=info)
         grid=info["light_grid"]
         self.assertEqual((n,grid["intervals"],grid["steady"]),(12,13,12))
+        self.assertEqual(len(grid["ink_y_pct"]),n)
         start,end=grid["irregular_pct"][0]
         self.assertTrue(start<100*base[0][0]<end)
         self.assertEqual([r[0] for r in rows],[r[0] for r in base[1:]])
@@ -738,6 +763,50 @@ class DiskFlow(unittest.TestCase):
             self.assertIn("missing",self.command("status",holdout=extra[:4])["holdout"])
             self.assertEqual(log.read_bytes(),snapshot)
             self.assertEqual(self.command("finish")["selected"],3)
+
+    def test_holdout_compares_close_rounds_after_an_error_with_no_rerank(self):
+        refs=[self.pic("ref"+str(i),i) for i in range(3,8)]
+        extra=[self.pic("other"+str(i),i) for i in range(8,13)]
+        original=session.inspect_file
+        def inspect(path,paper,**kwargs):
+            digest,_=original(path,paper,**kwargs)
+            with Image.open(path) as im:
+                value=im.getpixel((1,40))
+            fraction=.3 if 8<=value<=12 else (.21 if value==14 else .2)
+            return digest,np.array([.06,.45,.15,fraction])
+        with patch.object(session,"inspect_file",side_effect=inspect):
+            self.command("start",reference=refs,limit=4)
+            self.command("rate",error="漏字",checked=False,scores=None,notes=None)
+            self.command("rate",image=self.pic("first",17))
+            self.command("rate",image=self.pic("next",14))
+            # The top two are not necessarily the first and last correct drafts.
+            self.command("rate",image=self.pic("other",15),scores=["66654","444","xxx","54"])
+            before=self.command("status")
+            saved=(self.page/"review.json").read_bytes()
+            info=self.command("status",holdout=extra)
+            check=info.pop("holdout")
+            self.assertEqual(before,info)
+            self.assertEqual((check["baseline"],check["selected"]),(2,2))
+            self.assertNotIn("delta",check)
+            self.assertNotIn("near_pair",self.command("status",holdout=extra[:4])["holdout"])
+            pair=check["near_pair"]
+            self.assertEqual((pair["selected"],pair["alternate"]),(2,3))
+            self.assertEqual(pair["delta"],dict(primary=.9,holdout=-.6))
+            self.assertIn("随参考页改变",pair["comparison"])
+            self.assertEqual((self.page/"review.json").read_bytes(),saved)
+            self.assertEqual(self.command("finish")["selected"],2)
+
+    def test_close_spacing_preserves_ties_absence_and_lower_score(self):
+        pair=dict(selected=5,alternate=3)
+        for v,phrase in ((18,"低于"),(22,"持平"),(24,"随参考页改变"),(None,None)):
+            rows=[dict(round=3,primary=20,holdout=22),dict(round=5,primary=19,holdout=v)]
+            result=session.compare_close_spacing(pair,rows)
+            if v is None:
+                self.assertIn("missing",result)
+                self.assertNotIn("delta",result)
+            else:
+                self.assertIn(phrase,result["comparison"])
+                self.assertEqual(result["delta"]["holdout"],v-22)
 
     def test_holdout_cannot_reinstate_a_withdrawn_draft_or_fill_points(self):
         self.command("start",limit=2)

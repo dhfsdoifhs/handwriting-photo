@@ -33,7 +33,7 @@ NEXT = {
 DELIVER = {"pass", "keep_best", "insufficient_evidence"}
 FAINT_NOTE = "按图高百分比核对淡线附近的文字、图表和短式。新增位置只供目视检查，不参与评分或划改折算。"
 LIGHT_NOTE = ("已预选淡横线纸。仅纸面定位用较浅阈值，正文仍按原墨色条件测量。"
-              "按图高百分比复查可测行和略过的位置，尤其留意图表、分式和框边。"
+              "原图复查用 ink_y_pct，按图高百分比定位每行墨迹。measured_y_pct 沿纸格对齐，两者逐行对应。留意图表、分式和框边。"
               "本页原样、试稿和留出页统一方法，不能换纸型择高分。")
 COPY_NOTE = "纸面比例、墨迹分布和至少两行位置高度重合。已排除疑似副本，请目视核实。不能据此判断书写者身份。"
 
@@ -508,6 +508,27 @@ def page_state(job, folder, pages):
     return result
 
 
+def compare_close_spacing(pair, drafts):
+    """Compare just the two already selected rounds, even if earlier ones failed."""
+    numbers = {r["round"]: r for r in drafts}
+    choice, other = pair["selected"], pair["alternate"]
+    info = dict(selected=choice, alternate=other)
+    if any(numbers[i][group] is None for i in (choice, other) for group in ("primary","holdout")):
+        info["missing"] = "近分两稿中有疏密缺测，不比较先后。"
+        return info
+    delta = {key: round(numbers[choice][key] - numbers[other][key], 4)
+             for key in ("primary", "holdout")}
+    info["delta"] = delta
+    product = delta["primary"] * delta["holdout"]
+    if product < 0:
+        info["comparison"] = "两稿疏密的先后随参考页改变，不能据此改选或认定其中一稿更稳定。"
+    elif product == 0:
+        info["comparison"] = "至少一组中两稿疏密持平，不能据此区分高低。"
+    else:
+        info["comparison"] = "两组疏密的先后一致，选中稿均" + ("高于" if delta["primary"] > 0 else "低于") + "另一稿。"
+    return info
+
+
 def check_holdout(job, folder, pages, result, paths):
     """Read a reserved set only after selection. Never feed it into the ranking."""
     require(result["action"] in DELIVER, "选稿尚未确定，留出的原样请在定稿后再看")
@@ -571,6 +592,8 @@ def check_holdout(job, folder, pages, result, paths):
         original = points(row, refs) if "spacing" in record else None
         reserved = points(row, control) if row is not None else None
         report["drafts"].append(dict(round=number, primary=original, holdout=reserved))
+    if "near_tie" in result:
+        report["near_pair"] = compare_close_spacing(result["near_tie"], report["drafts"])
     first = report["drafts"][0]
     best = next(r for r in report["drafts"] if r["round"] == result["best"])
     report["baseline"] = first["round"]

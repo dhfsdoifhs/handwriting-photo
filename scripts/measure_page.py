@@ -208,7 +208,7 @@ def light_regular(lines, pitch):
     return (np.abs(centers-pitch)<.10*pitch) & (np.abs(local-pitch)<.10*pitch)
 
 
-def ruled_rows(ink,dotted,guide=None,located=None,*,light_print=None):
+def ruled_rows(ink,dotted,guide=None,located=None,*,light_print=None,origins=None):
     xs,lines,p=located if located is not None else locate(ink)
     borders = double_borders(ink, xs, lines, p) if dotted else []
     if dotted and guide is not None:
@@ -277,6 +277,8 @@ def ruled_rows(ink,dotted,guide=None,located=None,*,light_print=None):
             if guide is not None:
                 guide["print_only_footer_pct"] = round(100*base/ink.shape[0],2)
             mask.fill(False)
+        if origins is not None:
+            origins[base]=int(yy[0])
         yield base,pitch,(mask,rel)
     if dotted and dot is None:
         if guide is not None:
@@ -615,8 +617,10 @@ def _measure_ink(ink,paper,details,profiles,guide,located,*,screen_lines=False,l
     left = int(.115*ink.shape[1])  # same sampling strip as locate()
     groups,panels,stems={},{},{}
     ink_centers, cues = {}, {}
+    origins = {} if light_print is not None and guide is not None else None
+    physical = {}
     bands=plain_rows(ink,with_x=True) if plain else ruled_rows(
-        ink,paper=='dotted',guide,located,light_print=light_print)
+        ink,paper=='dotted',guide,located,light_print=light_print,origins=origins)
     for center,pitch,obj,*x in bands:
         if profiles is not None and not plain:
             mask, rel = obj
@@ -665,6 +669,10 @@ def _measure_ink(ink,paper,details,profiles,guide,located,*,screen_lines=False,l
             # Point at ink, not an empty baseline when a fraction crosses a rule.
             y = center if plain else center - float(np.median(marks))*pitch
             ink_centers.setdefault(center, []).append(y)
+            if origins is not None:
+                # A short line at a curved edge may sit far from the height
+                # of the central rule. Keep both coordinates for a visual check.
+                physical[center]=origins[center]+float(np.median(np.nonzero(mask)[0]))
             if not plain:
                 cues[center] = ink_span(mask, pitch, marks, start, end)
                 if guide is not None:
@@ -708,6 +716,9 @@ def _measure_ink(ink,paper,details,profiles,guide,located,*,screen_lines=False,l
             if details is not None:
                 details.append((float(np.median(ink_centers[center])/ink.shape[0]),
                                 len(local),rows[-1],cues.get(center)))
+                if center in physical:
+                    pct=round(100*physical[center]/ink.shape[0],2)
+                    guide["light_grid"].setdefault("ink_y_pct",[]).append(pct)
     if len(rows)<3: raise ValueError('too few measurable gaps')
     return len(rows),np.median(rows,0)
 
