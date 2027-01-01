@@ -32,6 +32,9 @@ NEXT = {
 }
 DELIVER = {"pass", "keep_best", "insufficient_evidence"}
 FAINT_NOTE = "按图高百分比核对淡线附近的文字、图表和短式。新增位置只供目视检查，不参与评分或划改折算。"
+LIGHT_NOTE = ("已预选淡横线纸。仅纸面定位用较浅阈值，正文仍按原墨色条件测量。"
+              "按图高百分比复查可测行和略过的位置，尤其留意图表、分式和框边。"
+              "本页原样、试稿和留出页统一方法，不能换纸型择高分。")
 COPY_NOTE = "纸面比例、墨迹分布和至少两行位置高度重合。已排除疑似副本，请目视核实。不能据此判断书写者身份。"
 
 
@@ -172,7 +175,7 @@ def start(args):
         require(0 < aspect <= 10 and 0 <= first < last <= 100 and lines > 0, "请核对画幅、首末行和所需格数")
     refs, hashes, rows, observed, positions, blue = [], [], [], [], [], []
     usable, spans, widths, pixels, plain = [], [], [], [], []
-    known, excluded, faint = [], [], []
+    known, excluded, faint, light = [], [], [], []
     screen = args.paper != "manual" and len(args.reference)>1
     for idx, p in enumerate(args.reference,1):
         path = p.resolve(strict=True)
@@ -194,6 +197,8 @@ def start(args):
         hashes.append(sha.hex())
         if guide.get("faint_rules"):
             faint.append(dict(reference=len(refs), **guide["faint_rules"]))
+        if args.paper=="ruled-light":
+            light.append(dict(reference=len(refs), used=row is not None, **guide.get("light_grid",{})))
         if fingerprint:
             pixels.append(fingerprint)
         if guide.get("unruled"):
@@ -221,6 +226,8 @@ def start(args):
         info["possible_copies"] = dict(excluded=excluded, note=COPY_NOTE)
     if faint:
         info["faint_rules"] = dict(references=faint, note=FAINT_NOTE)
+    if light:
+        info["light_grid"] = dict(references=light, note=LIGHT_NOTE)
     if target is not None:
         content = read_text(target)
         job["target"] = dict(source=str(target.resolve()), text=content)
@@ -465,6 +472,8 @@ def page_state(job, folder, pages):
             record["blue_share"] = guide.get("blue_share")
         if guide.get("faint_rules"):
             record["faint_rules"] = dict(**guide["faint_rules"], note=FAINT_NOTE)
+        if job["paper"]=="ruled-light":
+            record["light_grid"] = dict(**guide.get("light_grid",{}),note=LIGHT_NOTE)
     if result["action"] == "repair":
         result["repair_file"] = str(folder / job["rounds"][-1]["file"])
     if result["action"] == "revise" and "error" in result["history"][-1]:

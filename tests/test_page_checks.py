@@ -495,6 +495,167 @@ class DiskFlow(unittest.TestCase):
         a[8:32,15:150:4]=True
         self.assertFalse(edge())
 
+    def test_light_paper_uses_the_same_body_mask_for_all_print_strengths(self):
+        control=self.ruled(8)
+        n,base=m.measure(control,"ruled")
+        for count in (0,9,14):
+            light=self.ruled(8,faint=count)
+            info={"check_faint":True}
+            rows=[]
+            before=light.read_bytes()
+            with Image.open(light) as im:
+                data=np.asarray(im)
+                np.testing.assert_array_equal(m.ink_mask(data,"ruled"),m.ink_mask(data,"ruled-light"))
+            got,metrics=m.measure(light,"ruled-light",rows,guide=info)
+            self.assertEqual((got,len(rows)),(n,n))
+            np.testing.assert_array_equal(metrics,base)
+            self.assertEqual(info["light_grid"]["steady"],13)
+            self.assertEqual(info["light_grid"]["measured_y_pct"],[round(r[0]*100,2) for r in rows])
+            self.assertNotIn("faint_rules",info)
+            self.assertEqual(before,light.read_bytes())
+
+    def test_light_set_stays_locked_for_reference_draft_and_holdout(self):
+        refs=[self.ruled(i,faint=14) for i in range(5)]
+        clone=self.ruled(2,scale=2,faint=14)
+        initial=self.command("start",paper="ruled-light",reference=refs+[clone])
+        self.assertEqual(initial["usable_references"],5)
+        self.assertEqual(len(initial["light_grid"]["references"]),5)
+        self.assertTrue(all(v["used"] for v in initial["light_grid"]["references"]))
+        self.assertEqual(initial["possible_copies"]["excluded"][0]["matches"],3)
+        self.assertEqual(session.load(self.page)["paper"],"ruled-light")
+        before=(self.page/"review.json").read_bytes()
+        self.assertEqual(self.command("status")["light_grid"],initial["light_grid"])
+        self.assertEqual((self.page/"review.json").read_bytes(),before)
+        result=self.command("rate",image=self.ruled(9,faint=14))
+        row,=result["history"]
+        self.assertIn("spacing",row)
+        self.assertEqual(len(row["light_grid"]["measured_y_pct"]),13)
+        self.assertNotIn("faint_rules",row)
+        seen=(self.page/"review.json").read_bytes()
+        status=self.command("status",holdout=[self.ruled(i,faint=14) for i in range(10,15)])
+        self.assertEqual(status["holdout"]["usable"],5)
+        self.assertEqual(status["history"],result["history"])
+        self.assertEqual((self.page/"review.json").read_bytes(),seen)
+
+    def test_light_grid_locks_out_short_or_disagreeing_series(self):
+        sample=np.zeros((1000,200),bool)
+        sample[::5,:]=True
+        def levels(coords,step=45):
+            return (None,np.repeat(np.asarray(coords)[:,None],32,1),step)
+        y=np.arange(100,900,45)
+        good=levels(y)
+        for paper,body in [(levels(y[:11]),None),(levels(y[:13]),None),
+                           (good,levels(y[3:]+16)),(good,levels(y,34)),
+                           (levels(y+np.tile([9,-9],9)),None)]:
+            with self.subTest(n=len(paper[1])):
+                with patch.object(m,"locate",side_effect=[paper,body]):
+                    with self.assertRaises(ValueError):
+                        m.light_levels(sample,sample,{})
+        with patch.object(m,"locate",side_effect=[good,levels(y[5:])]):
+            info={}
+            self.assertIs(m.light_levels(sample,sample,info),good)
+            self.assertEqual(info["anchors"],info["aligned"])
+        with self.assertRaisesRegex(ValueError,"contrast"):
+            m.light_levels(~sample,sample,{})
+
+    def test_light_grid_is_not_a_fallback_for_text_or_secondary_guides(self):
+        path=self.ruled(14,faint=14)
+        with Image.open(path) as im:
+            a=np.array(im)
+        for y in range(135,856,60):
+            a[y-40:y-38,35:-35:3]=200
+        Image.fromarray(a).save(path)
+        info={}
+        with self.assertRaisesRegex(ValueError,"internal guides"):
+            m.measure(path,"ruled-light",guide=info)
+        self.assertIn("missing",info["light_grid"])
+        invalid=self.command("start",paper="ruled-light",reference=[path,self.ref])
+        self.assertEqual(invalid["usable_references"],0)
+        self.assertNotIn("median",invalid)
+        self.assertTrue(all(not ref["used"] for ref in invalid["light_grid"]["references"]))
+        self.assertNotIn("spacing",self.command("rate")["history"][0])
+
+    def test_a_broad_dark_fill_can_split_a_rule_without_becoming_a_text_row(self):
+        path=self.ruled(16,faint=14)
+        with Image.open(path) as im:
+            a=np.array(im)
+        a[260:312,100:810]=240
+        for x in (128,289,450,611):
+            a[284:304,x:x+148]=34
+        Image.fromarray(a).save(path)
+        info={}
+        n,_=m.measure(path,"ruled-light",guide=info)
+        self.assertEqual(n,12)
+        grid=info["light_grid"]
+        self.assertTrue(any(start<=32.6<=end for start,end in grid["irregular_pct"]))
+        self.assertFalse(any(30<y<35 for y in grid["measured_y_pct"]))
+
+    def test_light_grid_excludes_the_full_cell_below_an_offset_header(self):
+        path=self.ruled(16,faint=14)
+        base=[]
+        m.measure(path,"ruled-light",base)
+        with Image.open(path) as im:
+            a=np.array(im)
+        a[75:77,35:-35]=240
+        a[65:67,35:-35]=205
+        Image.fromarray(a).save(path)
+        rows=[]
+        info={}
+        n,values=m.measure(path,"ruled-light",rows,guide=info)
+        grid=info["light_grid"]
+        self.assertEqual((n,grid["intervals"],grid["steady"]),(12,13,12))
+        start,end=grid["irregular_pct"][0]
+        self.assertTrue(start<100*base[0][0]<end)
+        self.assertEqual([r[0] for r in rows],[r[0] for r in base[1:]])
+        np.testing.assert_array_equal(values,m.measure(path,"ruled-light")[1])
+
+    def test_light_grid_checks_local_distance_even_when_medians_look_regular(self):
+        lines=np.array([[50,70,80,80,90],[120,137,140,150,165]])
+        self.assertEqual(np.diff(np.median(lines,axis=1)).item(),60)
+        self.assertFalse(m.light_regular(lines,60).item())
+        for step in [54,66]:
+            self.assertFalse(m.light_regular(np.array([[30]*5,[30+step]*5]),60).item())
+
+    def test_light_grid_skips_overwide_rows_without_counting_their_ink(self):
+        path=self.ruled(16,faint=14)
+        with Image.open(path) as im:
+            a=np.array(im)
+        # A broad shape followed by narrow strokes in the same band.
+        a[260:312,100:810]=240
+        a[284:304,128:276]=34
+        for x in (289,321,353):
+            a[284:304,x:x+18]=34
+        Image.fromarray(a).save(path)
+        info={}
+        n,values=m.measure(path,"ruled-light",guide=info)
+        self.assertEqual(n,12)
+        y,=info["light_grid"]["skipped_y_pct"]
+        self.assertAlmostEqual(y,32.6,delta=.2)
+        self.assertNotIn(y,info["light_grid"]["measured_y_pct"])
+        self.assertTrue(np.isfinite(values).all())
+
+    def test_light_mode_cli_accepts_a_predeclared_page_and_never_awards_four_references(self):
+        refs=[self.ruled(i,faint=14) for i in range(4)]
+        draft=self.ruled(9,faint=14)
+        argv=["measure_page.py","--paper","ruled-light","--reference",*map(str,refs),"--test",str(draft)]
+        with patch.object(sys,"argv",argv), redirect_stdout(io.StringIO()) as logs:
+            m.main()
+        self.assertIn("No score",logs.getvalue())
+        self.assertIn("13",logs.getvalue())
+        self.assertNotIn("inspect faint rules",logs.getvalue())
+
+    def test_segmented_frame_needs_both_concentration_and_thin_strokes(self):
+        mask=np.zeros((48,640),bool)
+        for i in range(10):
+            mask[15:18,40*i:40*i+25]=True
+        mask[5:40,396:398]=True
+        starts,ends=m.runs(mask.sum(0)>=2)
+        self.assertFalse(m.thin_rule_fragment(mask,60,starts,ends))
+        row=np.nonzero(mask)[0]/60
+        self.assertTrue(m.thin_rule_fragment(mask,60,starts,ends,row))
+        mask[4:30,0:390:6]=True
+        self.assertFalse(m.thin_rule_fragment(mask,60,starts,ends,np.nonzero(mask)[0]/60))
+
     def test_faint_reference_is_reported_but_not_a_full_sample(self):
         plan=self.command("start",reference=[self.ruled(0,faint=9),self.ruled(1)])
         self.assertEqual(plan["usable_references"],1)

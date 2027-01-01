@@ -6,7 +6,7 @@ import numpy as np
 from PIL import Image
 
 PLAIN_PAPERS = ('plain', 'plain-blue')
-PAPERS = ('dotted', 'ruled', *PLAIN_PAPERS)
+PAPERS = ('dotted', 'ruled', 'ruled-light', *PLAIN_PAPERS)
 
 
 def displayed_pixels(im):
@@ -201,27 +201,51 @@ def double_borders(ink, xs, lines, pitch):
     return borders
 
 
-def ruled_rows(ink,dotted,guide=None,located=None):
+def light_regular(lines, pitch):
+    """Exclude both displaced baselines and locally stretched light cells."""
+    centers = np.diff(np.median(lines, axis=1))
+    local = np.median(np.diff(lines, axis=0), axis=1)
+    return (np.abs(centers-pitch)<.10*pitch) & (np.abs(local-pitch)<.10*pitch)
+
+
+def ruled_rows(ink,dotted,guide=None,located=None,*,light_print=None):
     xs,lines,p=located if located is not None else locate(ink)
     borders = double_borders(ink, xs, lines, p) if dotted else []
     if dotted and guide is not None:
         guide["double_borders"] = borders
     bands = []
     histograms = []
-    for top,base in zip(lines,lines[1:]):
+    keep = light_regular(lines, p) if light_print is not None else None
+    for i,(top,base) in enumerate(zip(lines,lines[1:])):
+        # A double header can leave the lower red rule inside the text band.
+        # Omit the full irregular cell from both guide detection and scoring.
+        if keep is not None and not keep[i]:
+            continue
         pitch=float(np.median(base-top))
         if not .78*p<pitch<1.23*p: continue
         ref=np.interp(np.arange(xs[0],xs[-1]),(xs[:-1]+xs[1:])/2,base)
         yy=np.arange(max(0,int(np.min(base)-pitch)), min(ink.shape[0],int(np.max(base)+pitch*.1)))
-        if dotted:
-            region=ink[yy,xs[0]:xs[-1]]
+        if dotted or light_print is not None:
+            printing=ink if dotted else light_print
+            region=printing[yy,xs[0]:xs[-1]]
+            width=region.shape[1]
+            if light_print is not None:
+                # Check for intermediate printing in the gaps between letters.
+                # Dense text sharing a baseline can otherwise look like a guide.
+                relative=(ref[None,:]-yy[:,None])/pitch
+                region=region & (relative>.08) & (relative<.91)
+                gaps=region.sum(axis=0)<=max(2,.14*pitch)
+                width=max(gaps.sum(),.35*width)
+                region=region & gaps
             r,c=np.nonzero(region)
             bins=np.clip(np.rint(100*((ref[c]-yy[r])/pitch)).astype(int),0,100)
             counts=np.bincount(bins,minlength=101)
-            histograms.append(np.convolve(counts,np.ones(5),'same')/region.shape[1])
+            histograms.append(np.convolve(counts,np.ones(5),'same')/width)
         # Keep the baseline coordinates, not a floating-point copy of the page.
         bands.append((float(np.median(base)),pitch,yy,ref))
-    dot = dotted_position(histograms) if dotted else None
+    dot = dotted_position(histograms)
+    if light_print is not None and dot is not None:
+        raise ValueError('check contrast: repeated internal guides on light paper')
     if guide is not None and dotted:
         guide["checked_intervals"] = len(histograms)
         if dot is not None:
@@ -448,11 +472,45 @@ def stem_summary(bands):
     return dict(deg=round(center, 1), mad=round(spread, 1), lines=len(angles))
 
 
+def light_mask(data):
+    """Paper geometry only. This mask must never be used for handwriting."""
+    gray=data[:,:,1] if data.ndim==3 else data
+    return gray < .91*float(np.median(gray[::12,::12]))
+
+
+def light_levels(light, ink, info):
+    """Fixed preselected method. No fallback or scoring both ways."""
+    if not .002<light.mean()<.40:
+        raise ValueError('check contrast: insufficient light paper area')
+    levels=locate(light)
+    _,lines,pitch=levels
+    mid=np.median(lines,axis=1)
+    regular=light_regular(lines, pitch)
+    span=float((mid[-1]-mid[0])/ink.shape[0])
+    info.update(intervals=len(regular), steady=int(regular.sum()), span_pct=round(100*span,1))
+    if not regular.all():
+        info["irregular_pct"]=[[round(100*float(v)/ink.shape[0],2) for v in mid[i:i+2]]
+                               for i in np.flatnonzero(~regular)]
+    if regular.sum()<12 or regular.mean()<.8 or span<.60:
+        raise ValueError('too few regular intervals on light paper')
+    try:
+        _,old,base=locate(ink)
+    except (ValueError,IndexError):
+        # Pale lines may be invisible at the stricter body-ink threshold.
+        return levels
+    raw=np.median(old,axis=1)
+    nearest=np.min(np.abs(mid[:,None]-raw),axis=0)
+    matched=int(np.count_nonzero(nearest<.15*pitch))
+    info.update(anchors=len(raw), aligned=matched)
+    if abs(base/pitch-1)>.08 or matched<.75*len(raw):
+        raise ValueError('no stable line pitch across light and dark rules')
+    return levels
+
+
 def faint_locations(data, ink, located, standard):
     """Look for additional rows without changing the ink mask or any score."""
-    gray = data[:, :, 1] if data.ndim==3 else data
     try:
-        levels = locate(gray < .91*float(np.median(gray[::12, ::12])))
+        levels = locate(light_mask(data))
     except (ValueError, IndexError):
         return None
     _, new, pitch = levels
@@ -500,6 +558,25 @@ def measure(path,paper,details=None,profiles=None,guide=None):
     if not .002<ink.mean()<.40: raise ValueError('check contrast and background')
     if guide is not None and guide.get("want_pattern"):
         guide["pattern"] = page_pattern(ink)
+    if paper=='ruled-light':
+        info={}
+        if guide is not None:
+            guide["light_grid"]=info
+        light=light_mask(data)
+        rows=[]
+        try:
+            located=light_levels(light,ink,info)
+            result=_measure_ink(ink,paper,rows,profiles,guide,located,
+                                screen_lines=True,light_print=light)
+        except (ValueError,IndexError):
+            info["missing"]="淡线定位或可测字行不足。核对纸型、阴影和隔行印刷，不能补分。"
+            raise
+        info["measured_y_pct"]=[round(y*100,2) for y,*_ in rows]
+        if len(rows)<5:
+            info["missing"]="不足五行，疏密缺测。"
+        if details is not None:
+            details.extend(rows)
+        return result
     if paper=='ruled' and guide is not None and guide.get("check_faint"):
         located=None
         rows=[]
@@ -517,23 +594,29 @@ def measure(path,paper,details=None,profiles=None,guide=None):
     return _measure_ink(ink,paper,details,profiles,guide,None)
 
 
-def thin_rule_fragment(mask, pitch, start, end):
+def thin_rule_fragment(mask, pitch, start, end, marks=None):
     """A broken box or graph axis can span several gaps at a slant.
     Check column thickness as well as length so a line of writing inside a
     box is still available for visual inspection.
     """
-    if not len(start) or np.max(end-start)<=1.2*pitch:
+    if not len(start):
         return False
+    if np.max(end-start)<=1.2*pitch:
+        # A very faint broken edge may only show short pieces. Require
+        # concentration along a single horizontal trace as well as thin ink.
+        if marks is None or not len(marks) or np.mean(abs(marks-np.median(marks))<.09)<=.80:
+            return False
     counts=mask.sum(axis=0)
     return bool(counts.any() and np.percentile(counts[counts>0],90)<.11*pitch)
 
 
-def _measure_ink(ink,paper,details,profiles,guide,located,*,screen_lines=False):
+def _measure_ink(ink,paper,details,profiles,guide,located,*,screen_lines=False,light_print=None):
     plain=paper in PLAIN_PAPERS
     left = int(.115*ink.shape[1])  # same sampling strip as locate()
     groups,panels,stems={},{},{}
     ink_centers, cues = {}, {}
-    bands=plain_rows(ink,with_x=True) if plain else ruled_rows(ink,paper=='dotted',guide,located)
+    bands=plain_rows(ink,with_x=True) if plain else ruled_rows(
+        ink,paper=='dotted',guide,located,light_print=light_print)
     for center,pitch,obj,*x in bands:
         if profiles is not None and not plain:
             mask, rel = obj
@@ -553,7 +636,11 @@ def _measure_ink(ink,paper,details,profiles,guide,located,*,screen_lines=False):
         active=mask.sum(0)>=max(2,.029*pitch)
         if active.mean()<.06: continue
         start,end=runs(active)
-        if screen_lines and thin_rule_fragment(mask,pitch,start,end):
+        if screen_lines and (thin_rule_fragment(mask,pitch,start,end,marks)
+                             or (light_print is not None and np.max(end-start)>2.4*pitch)):
+            if light_print is not None and guide is not None:
+                y=(center-float(np.median(marks))*pitch)/ink.shape[0]
+                guide["light_grid"].setdefault("skipped_y_pct",[]).append(round(100*y,2))
             continue
         gaps=start[1:]-end[:-1]
         if plain and guide is not None and active.mean()>=.08:
