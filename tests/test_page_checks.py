@@ -131,6 +131,34 @@ class ReferenceChecks(unittest.TestCase):
         self.assertTrue(pc.transcript_errors("2z","22"))
         self.assertTrue(pc.transcript_errors("f′(x)","f(x)"))
 
+    def test_distinct_numeric_indices_keep_signs_and_values_out_of_hints(self):
+        cue = "同一字母的不同数字下标"
+        hints = pc.script_checks("r₁=−4，r₂=7\n\n3θ₁₀+θ_{11}/2\np_3+p₄")
+        self.assertEqual(hints["total"],3)
+        self.assertEqual(hints["rows"],[
+            dict(target_line=1,inspect=[cue]),
+            dict(target_line=3,inspect=[cue,"分数线"]),
+            dict(target_line=4,inspect=[cue,"右下标"])])
+        for value in ("r₁","θ","₁₀","−4","p_3"):
+            self.assertNotIn(value,str(hints))
+        self.assertTrue(pc.transcript_errors("r₁=−4，r₂=7","r₂=−4，r₁=7"))
+        self.assertTrue(pc.transcript_errors("r₁=−4，r₂=7","r₁=4，r₂=7"))
+        self.assertTrue(pc.transcript_errors("r₁","r_1"))
+
+    def test_numeric_index_comparison_is_local_to_a_variable_and_line(self):
+        for text in ("file_1+file_2","Q₁+q₂","m₁+p₂","θ₁+θ₁","x₁+x_{1}",
+                     "X₁₀+X_10","x_13a+x_15b","n₁+n1","x¹+x²"):
+            self.assertFalse(pc.different_indices(text),text)
+        self.assertIsNone(pc.script_checks("x₁=0\nx₂=2"))
+        self.assertTrue(pc.different_indices("2s_10+5s_12"))
+        self.assertTrue(pc.different_indices("A₁₁=A₁+1"))
+        self.assertTrue(pc.different_indices("设ξ₀=ξ₁"))
+
+    def test_repeated_index_alerts_do_not_hide_other_dangers(self):
+        report=pc.script_checks("a₁,a₂\n"*9+"F⁻¹(x)\naB(t)=3\nf′(x)=2")
+        self.assertEqual((len(report["rows"]),report["total"]),(6,12))
+        self.assertEqual([r["target_line"] for r in report["rows"]][-3:],[10,11,12])
+
     def test_many_subscripts_do_not_hide_a_late_negative_exponent(self):
         report = pc.script_checks("u_a=v_b\n"*9+"\ng(t)=e⁻²ᵗ")
         self.assertEqual(report["total"],10)

@@ -93,6 +93,19 @@ MATH_MARKS = {"\u0304": "上横线", "\u0305": "上划线", "\u0332": "下划线
               "\u0302": "上尖号", "\u0303": "上波浪线", "\u0338": "斜划线"}
 
 
+def different_indices(line):
+    """Spot two numeric indices on the same variable without changing the readback."""
+    first = {}
+    for match in re.finditer(
+            r"(?<![a-zA-Zα-ωΑ-Ω_])([a-zA-Zα-ωΑ-Ω])"
+            r"(?:([₀-₉]+)|_(?:([0-9]+)(?![a-zA-Z0-9_])|\{([0-9]+)\}))", line):
+        name, lower, plain, braced = match.groups()
+        index = unicodedata.normalize("NFKC", lower) if lower else plain or braced
+        if first.setdefault(name, index) != index:
+            return True
+    return False
+
+
 def script_checks(body):
     """Flag cramped maths on the draft without presenting answers as a readback."""
     rows = []
@@ -102,6 +115,8 @@ def script_checks(body):
             checks.append("上下标")
         if re.search(r"⁻[⁰¹²³⁴⁵⁶⁷⁸⁹ⁿ]", line):
             checks.append("上标负号")
+        if different_indices(line):
+            checks.append("同一字母的不同数字下标")
         if re.search(r"2[zZ]|[zZ]2|1[lI]|[lI]1|0[oO]|[oO]0|5[sS]|[sS]5", line):
             checks.append("易混的数字和字母")
         if re.search(r"(?<![a-zA-Z_])[a-zα-ω][A-Z]\s*[(（]", line):
