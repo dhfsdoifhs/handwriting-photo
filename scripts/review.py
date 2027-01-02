@@ -101,6 +101,23 @@ def check_applicability(job, obs):
         require(obs["visual"][0][2] is None, "核定正文没有数字，字形第三位请填 x")
 
 
+def glyph_focus(values):
+    """Locate the largest observed shortfall without altering a score."""
+    labels = ("文字结构","字母笔势","数字轮廓","符号与分式","同字变化")
+    prompts = (
+        "找同一字的两次写法。先比主体高宽和部件位置，只改有差异的开口、交点或收笔。",
+        "对照两处同字母的起笔、弯折和伸出基线的长度，保持大小写、上点和导数撇。",
+        "对照两处数字的起笔、转角和底脚，用同一书写者的样本描述差异，分清角标和正文。",
+        "找两处同类符号。核对横画长短与斜度、括号开口或分数上下的距离，保住负号和角标。",
+        "比较两处同字的交点和收笔。按同一人的原样保留共同骨架，只让落笔有可见依据的变化。")
+    losses = [(cap-score,(cap-score)/cap,i) for i,(score,cap) in enumerate(zip(values,MAXIMA[0]))
+              if score is not None and score<cap]
+    if not losses:
+        return None
+    _,_,i=max(losses, key=lambda x:x[:2])
+    return dict(part=labels[i],score=values[i],maximum=MAXIMA[0][i],inspect=prompts[i])
+
+
 def gap_change(row, refs, paper):
     parts, lo, med, hi = spacing(row, refs)
     loss = np.array([8, 4, 4, 9]) - parts
@@ -288,6 +305,10 @@ def review(job, folder, reader=None):
                 obs = second if second is not None and other[idx] < primary[idx] else item
                 focus = {"category": NAMES[idx], "evidence": obs["notes"][idx],
                          "change": PROMPTS[idx]}
+                if idx==0:
+                    detail=glyph_focus(obs["visual"][0])
+                    if detail:
+                        focus["glyph_focus"]=detail
     out = {"target": TARGET, "usable_references": len(refs), "history": history,
            "best": best[1]["round"] if best else None, "stale": stale}
     if best and best[1]["eligible"]:

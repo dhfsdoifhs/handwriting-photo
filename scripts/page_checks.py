@@ -46,6 +46,53 @@ def strike_checks(body, items):
                      "每项最多列六行，忽略空白并合并近似的上下标和全半角。仅提示，仍须独立读回正文。")
 
 
+def glyph_checks(body):
+    """Pick non-overlapping pairs in the target. Never return the target strings."""
+    first, best = {}, {}
+    def observe(kind, value, line, start, weight):
+        q = (line,start+1,len(value))
+        earlier = first.setdefault((kind,value),q)
+        if line==earlier[0] and q[1]<earlier[1]+earlier[2]:
+            return
+        rank = (line!=earlier[0], weight, min(6,len(value)), line-earlier[0])
+        if kind not in best or rank>best[kind][0]:
+            best[kind] = rank, earlier, q
+
+    for row,line in enumerate(body.splitlines(),1):
+        # Skip list numbers. A large section number makes a poor comparison
+        # with a digit in ordinary text or a denominator.
+        prefix = re.match(r"\s*(?:\d+[.、．](?!\d)|[（(]\d+[）)])",line)
+        start = prefix.end() if prefix else 0
+        for pos in range(start,len(line)):
+            c=line[pos]
+            if c.isdigit():
+                observe("digits",c,row,pos,int(c.isdecimal()))
+            elif c in "=+−±×÷∩∪≤≥≈∈∉()（）[]{}／/⁄∕∫√∑":
+                observe("symbols",c,row,pos,int(c in "／/⁄∕"))
+            elif '\u3400'<=c<='\u9fff':
+                for end in range(pos+1,min(len(line),pos+4)+1):
+                    if not '\u3400'<=line[end-1]<='\u9fff':
+                        break
+                    observe("repeated",line[pos:end],row,pos,1)
+        # Match whole words and simple function notation, not short arbitrary
+        # substrings shared by unrelated words. Positions index the source text.
+        for hit in re.finditer(r"(?:[A-Za-z]{1,8}\([A-Za-z0-9]{1,5}\))|[^\W\d_\u3400-\u9fff]+",line):
+            word=hit.group()
+            if len(word)<=32 and any(c.isalpha() for c in word):
+                observe("repeated",word,row,hit.start(),2 if word.endswith(')') else 1)
+    if not best:
+        return None
+    return dict(pairs={k:[dict(target_line=i,column=j,length=n) for i,j,n in (a,b)]
+                       for k,(_,a,b) in best.items()},
+                note="按底稿定位同一数字、符号或字串。行列从 1 起，空白也计入。"
+                     "先独立读图，再查对应笔画和同字变化。位置仅供对照，不计分。")
+
+
+MATH_MARKS = {"\u0304": "上横线", "\u0305": "上划线", "\u0332": "下划线",
+              "\u0307": "上点", "\u0308": "双上点", "\u20d7": "向右箭头",
+              "\u0302": "上尖号", "\u0303": "上波浪线", "\u0338": "斜划线"}
+
+
 def script_checks(body):
     """Flag cramped maths on the draft without presenting answers as a readback."""
     rows = []
@@ -57,6 +104,11 @@ def script_checks(body):
             checks.append("上标负号")
         if re.search(r"2[zZ]|[zZ]2|1[lI]|[lI]1|0[oO]|[oO]0|5[sS]|[sS]5", line):
             checks.append("易混的数字和字母")
+        if re.search(r"(?<![a-zA-Z_])[a-zα-ω][A-Z]\s*[(（]", line):
+            checks.append("紧贴函数的前置字母")
+        strokes = unicodedata.normalize("NFD" if re.search(r"[=±−+÷≈≥≤]", line) else "NFC", line)
+        if any(c in MATH_MARKS for c in strokes):
+            checks.append("附加笔画")
         if re.search(r"(?<![a-zA-Z0-9_])[a-zA-Z]_(?:[a-zA-Z0-9](?![a-zA-Z0-9_])|\{[a-zA-Z0-9]+\})", line):
             checks.append("右下标")
         if re.search(r"(?<![a-zA-Z0-9])[a-zA-Z](?:[′″]|'{1,2}(?=\s*(?:[=()＋+−*/-]|$)))", line):
@@ -67,12 +119,29 @@ def script_checks(body):
             rows.append(dict(target_line=number, inspect=checks))
     if rows:
         # Repeated subscripts early on a page must not hide a later negative exponent.
-        priority = {"上下标", "上标负号", "易混的数字和字母"}
-        keep = sorted(rows, key=lambda r: (priority.isdisjoint(r["inspect"]), -len(r["inspect"])))[:6]
+        priority = {"上下标", "上标负号", "易混的数字和字母", "附加笔画", "紧贴函数的前置字母"}
+        ordered = sorted(rows, key=lambda r: (priority.isdisjoint(r["inspect"]), -len(r["inspect"])))
+        # A repeated cue on many rows should not crowd out a different risk.
+        keep, extra, found = [], [], set()
+        for item in ordered:
+            (extra if found.issuperset(item["inspect"]) else keep).append(item)
+            found.update(item["inspect"])
+        keep = (keep + extra)[:6]
         return dict(rows=sorted(keep,key=lambda r:r["target_line"]), total=len(rows),
-                    note="按底稿行号回看对应算式，辨清上下标、分数线、撇和形近字符。"
+                    note="按底稿行号回看对应算式。辨清上下标、分数线、撇和形近字符，检查函数前的因子和字母上方的短笔。"
                          "先独立读图，再核对。仅提示易错处，不能确认图上有这些笔画。")
     return None
+
+
+def difference_text(text):
+    """Make a detached combining stroke visible next to its Unicode value."""
+    part = text[:24]
+    if part and unicodedata.category(part[0]).startswith("M"):
+        part = "◌" + part
+    marks = dict.fromkeys(c for c in unicodedata.normalize("NFD", text[:24])
+                          if unicodedata.category(c).startswith("M"))
+    labels = [f"U+{ord(c):04X} {MATH_MARKS.get(c, '组合符号')}" for c in list(marks)[:3]]
+    return part + ("…" if len(text)>24 else "") + ("（" + "，".join(labels) + "）" if labels else "")
 
 
 def transcript_errors(target, readback):
@@ -86,10 +155,9 @@ def transcript_errors(target, readback):
         before = want[max(0, i-8):i]
         after = want[j:j+8]
         expected, actual = want[i:j], got[a:b]
-        def short(s):
-            return s[:24] + ("…" if len(s)>24 else "")
-        problems.append(f"底稿第{i+1}字符附近「{before}【{short(expected)}】{after}」"
-                        + (f"读成「{short(actual)}」" if actual else "漏写"))
+        verb = "多写" if kind == "insert" else "读成"
+        problems.append(f"底稿第{i+1}字符附近「{before}【{difference_text(expected)}】{after}」"
+                        + (f"{verb}「{difference_text(actual)}」" if actual else "漏写"))
         if len(problems) == 3:
             break
     return problems

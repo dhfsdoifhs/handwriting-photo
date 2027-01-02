@@ -60,6 +60,54 @@ class ReferenceChecks(unittest.TestCase):
         many=pc.script_checks("x₁²\n"*8)
         self.assertEqual((len(many["rows"]),many["total"]),(6,8))
 
+    def test_glyph_pairs_keep_line_breaks_and_source_columns_private(self):
+        body="1.  Y(s)=2/s\n\n（2） Y(s)=3/(s+2)"
+        result=pc.glyph_checks(body)
+        self.assertEqual(set(result["pairs"]),{"digits","symbols","repeated"})
+        for kind,value in [("digits","2"),("symbols","/"),("repeated","Y(s)")]:
+            a,b=result["pairs"][kind]
+            self.assertEqual((a["target_line"],b["target_line"]),(1,3))
+            for point in (a,b):
+                row=body.splitlines()[point["target_line"]-1]
+                pos=point["column"]-1
+                self.assertEqual(row[pos:pos+point["length"]],value)
+        self.assertEqual(a["column"],5)
+        self.assertNotIn("Y(s)",str(result))
+        self.assertNotIn("/(s+",str(result))
+
+    def test_glyph_pairs_work_for_words_han_and_nonoverlapping_repetitions(self):
+        self.assertIsNone(pc.glyph_checks("1. 红色\n2. Blue\n①"))
+        self.assertIsNone(pc.glyph_checks("1. a\n(1) A\nx²\nb2"))
+        self.assertIsNone(pc.glyph_checks("Überblick üben"))
+        self.assertEqual(pc.glyph_checks("Öffnung\nÖffnung")["pairs"]["repeated"][0]["length"],7)
+        pair=pc.glyph_checks("分分分")["pairs"]["repeated"]
+        self.assertEqual([r["length"] for r in pair],[1,1])
+        self.assertLessEqual(pair[0]["column"]+pair[0]["length"],pair[1]["column"])
+        pair=pc.glyph_checks("先看末行\n先看文字")["pairs"]["repeated"]
+        self.assertEqual(pair[0]["length"],2)
+
+    def test_glyph_pairs_avoid_question_numbers_and_do_not_combine_digit_levels(self):
+        self.assertIsNone(pc.glyph_checks("21. 题\n2"))
+        self.assertIsNone(pc.glyph_checks("2\n₂\n²"))
+        self.assertEqual(set(pc.glyph_checks("²\n²")["pairs"]),{"digits"})
+        self.assertEqual(pc.glyph_checks("2.7\n2.9")["pairs"]["digits"][0]["column"],1)
+        pairs=pc.glyph_checks("a²+8\nb²+8")["pairs"]
+        self.assertEqual(pairs["digits"][0]["column"],4)
+        self.assertEqual(pairs["symbols"][0]["column"],3)
+        self.assertNotIn("repeated",pairs)
+        many=pc.glyph_checks("测量 7+7\n"*300)
+        self.assertTrue(all(len(v)==2 for v in many["pairs"].values()))
+
+    def test_glyph_focus_prefers_larger_observed_loss_only(self):
+        self.assertIsNone(review.glyph_focus([9,9,None,6,4]))
+        self.assertIsNone(review.glyph_focus([None]*5))
+        for expected,values in [("同字变化",[7,9,5,6,2]),("数字轮廓",[9,9,3,5,3]),
+                                ("符号与分式",[8,9,None,4,3]),("文字结构",[6,9,None,6,None]),
+                                ("字母笔势",[9,7,None,None,None])]:
+            before=values[:]
+            self.assertEqual(review.glyph_focus(values)["part"],expected)
+            self.assertEqual(before,values)
+
     def test_signed_stems_across_resolutions(self):
         for pitch in [32, 46, 60, 110, 180]:
             y, x = np.indices((int(pitch*.65), 7*pitch))
@@ -88,6 +136,44 @@ class ReferenceChecks(unittest.TestCase):
         self.assertEqual(report["total"],10)
         self.assertEqual(len(report["rows"]),6)
         self.assertEqual(report["rows"][-1],dict(target_line=11,inspect=["上标负号"]))
+
+    def test_script_checks_separate_compact_factor_from_function(self):
+        hints = pc.script_checks("aF(t)=1\n\nθG（u）=4/3\n3sM(s)=0")
+        self.assertEqual([row["target_line"] for row in hints["rows"]], [1,3,4])
+        self.assertEqual(hints["rows"][1]["inspect"], ["紧贴函数的前置字母","分数线"])
+        self.assertNotIn("aF",str(hints))
+        self.assertIsNone(pc.script_checks("getX(t)\nplain_A(q)\nG(t)\nA + B(x)"))
+        self.assertIn("【a】", pc.transcript_errors("aF(t)=1", "F(t)=1")[0])
+
+    def test_new_risks_are_not_hidden_by_repeated_formula_lines(self):
+        hints = pc.script_checks("2Z=0\n"*9+"v\u0304(t)=0\nsG(s)=0\nf′(x)=0")
+        self.assertEqual((len(hints["rows"]),hints["total"]),(6,12))
+        self.assertEqual([row["target_line"] for row in hints["rows"]][-3:],[10,11,12])
+        self.assertIn("附加笔画", hints["rows"][-3]["inspect"])
+        self.assertIsNone(pc.script_checks("O\u0308ffnung u\u0308ben"))
+        self.assertEqual(pc.script_checks("ẋ=2")["rows"][0]["inspect"],["附加笔画"])
+
+    def test_combining_insertions_and_omissions_are_legible(self):
+        for stroke,code,label in [("\u0304","0304","上横线"),("\u0305","0305","上划线"),
+                                  ("\u20d7","20D7","向右箭头"),("\u0329","0329","组合符号")]:
+            plain, marked = "v+1", "v"+stroke+"+1"
+            for left,right,verb in [(plain,marked,"多写"),(marked,plain,"漏写")]:
+                error, = pc.transcript_errors(left,right)
+                self.assertIn("◌"+stroke,error)
+                self.assertIn("U+"+code+" "+label,error)
+                self.assertIn(verb,error)
+        self.assertIn("U+0307 上点", pc.transcript_errors("x", "ẋ")[0])
+        self.assertEqual(pc.transcript_errors("ẋ", "x\u0307"), [])
+
+    def test_combining_replacement_retains_both_marks_bounded(self):
+        issue, = pc.transcript_errors("v\u0304","v\u20d7")
+        for cue in ("U+0304","U+20D7","读成"):
+            self.assertIn(cue,issue)
+        self.assertIn("【 】", pc.transcript_errors("A B","AB")[0])
+        self.assertIn("【i】", pc.transcript_errors("i+x","+x")[0])
+        long = pc.difference_text("".join(map(chr, range(0x300,0x380))))
+        self.assertLessEqual(long.count("U+"),3)
+        self.assertIn("…",long)
 
     def test_unstable_or_short_stems_are_silent(self):
         self.assertIsNone(m.stem_curve(np.ones((12, 3), bool), 22))
@@ -364,6 +450,26 @@ class DiskFlow(unittest.TestCase):
         result=self.command("rate",readback=self.readback,seen_marks="1/1/1")
         self.assertFalse(result["history"][0]["transcript_match"])
         self.assertEqual(result["action"],"no_valid_draft")
+
+    def test_paired_glyph_hints_follow_locked_text_and_keep_the_best_valid_evidence(self):
+        body="2. 解 Y(s)=2/s\n再看 Y(s)=2/s"
+        self.target.write_text(body,encoding="utf8")
+        self.readback.write_text(body,encoding="utf8")
+        info=self.command("start",target=self.target,limit=3)
+        self.target.write_text("另文",encoding="utf8")
+        self.assertEqual(self.command("status")["glyph_checks"],info["glyph_checks"])
+        opts=dict(readback=self.readback,scores=["79562","555","xxx","55"])
+        seen=self.command("rate",**opts)
+        self.assertEqual(seen["glyph_focus"]["part"],"同字变化")
+        self.assertEqual(seen["best"],1)
+        self.assertEqual(seen["history"][0]["parts"]["字形"],29)
+        self.readback.write_text("2. 解 Y(s)=2/s\n再看 Y(s)=2/5",encoding="utf8")
+        failed=self.command("rate",image=self.pic("wrong",3),readback=self.readback)
+        self.assertFalse(failed["history"][1]["transcript_match"])
+        self.assertEqual(failed["glyph_focus"],seen["glyph_focus"])
+        self.assertEqual(failed["best"],seen["best"])
+        self.assertEqual(failed["glyph_checks"],info["glyph_checks"])
+        self.assertNotIn("glyph_focus",failed["history"][1])
 
     def test_invalid_preview_does_not_create_or_mutate_session(self):
         for options in [dict(marks="1"),dict(target=self.target,marks="0"),

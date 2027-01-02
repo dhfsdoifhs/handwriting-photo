@@ -15,7 +15,7 @@ from measure_page import PAPERS, measure, overlap_lines, plan, possible_copy, sp
 from review import check_applicability, inspect_file, require, review, visual
 from page_checks import (add_diagnostics, dotted_sheet, effective_lines, examples, grid_check, mark_plan, paper_checks,
                          mark_counts, run_width, softness_reference, read_text,
-                         script_checks, strike_checks, transcript_errors, transcript_key, unruled_comparison)
+                         glyph_checks, script_checks, strike_checks, transcript_errors, transcript_key, unruled_comparison)
 
 FIELDS = ["pitch/width", "ink/pitch", "gap/ink", "gap_fraction"]
 NEXT = {
@@ -235,6 +235,9 @@ def start(args):
         risks = script_checks(content)
         if risks:
             info["script_checks"] = risks
+        locations = glyph_checks(content)
+        if locations:
+            info["glyph_checks"] = locations
     if marks is not None:
         info["marks"] = job["marks"] = marks
         if mix is not None:
@@ -428,6 +431,9 @@ def state(job, folder, pages):
         risks = script_checks(job["target"]["text"])
         if risks:
             result["script_checks"] = risks
+        locations = glyph_checks(job["target"]["text"])
+        if locations:
+            result["glyph_checks"] = locations
     if result["action"] in {"generate", "repair", "revise", "recheck"}:
         if "target" in job:
             result["target_chars"] = len(transcript_key(job["target"]["text"]))
