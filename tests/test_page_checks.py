@@ -503,6 +503,106 @@ class DiskFlow(unittest.TestCase):
         self.assertEqual(info["drafts"],[])
         self.assertEqual(log.read_bytes(),snapshot)
 
+    def test_reserved_preflight_shows_counts_only_and_never_changes_the_primary_plan(self):
+        refs=[self.ruled(i) for i in range(6)]
+        extra=[self.ruled(i) for i in range(6,11)]+[self.pic("short",30),self.ruled(7,2)]
+        control=self.command("start",folder=self.base/"plain",reference=refs)
+        info=self.command("start",reference=refs,reserve=extra)
+        preview=info.pop("reserve")
+        self.assertEqual(info,control)
+        self.assertEqual(set(preview),{"supplied","usable","unmeasured","possible_copies","ready","note"})
+        self.assertEqual([preview[k] for k in ("supplied","usable","unmeasured","possible_copies","ready")],
+                         [7,5,1,1,True])
+        with self.assertRaisesRegex(ValueError,"定稿"):
+            self.command("status",reserved=True)
+        locked=session.load(self.page)
+        self.assertEqual(locked["references"],list(map(str,refs)))
+        for record,path in zip(locked["reserved"],extra):
+            self.assertEqual(set(record),{"file","sha256","pixels"})
+            self.assertEqual(record["sha256"],session.digest(path))
+        result=self.command("rate",image=self.ruled(20))
+        self.assertEqual(result,self.command("status"))
+        log=self.page/"review.json"
+        snapshot=log.read_bytes()
+        checked=self.command("status",reserved=True)
+        held=checked.pop("holdout")
+        self.assertEqual(result,checked)
+        self.assertEqual((held["usable"],held["unmeasured"]),(5,[6]))
+        self.assertEqual(held["possible_copies"]["excluded"][0]["matches"],{"holdout":2})
+        self.assertEqual(log.read_bytes(),snapshot)
+
+    def test_reservations_block_mixed_sets_and_reused_pages(self):
+        p=self.pic("extra",5)
+        with self.assertRaisesRegex(ValueError,"目视"):
+            self.command("start",paper="manual",reserve=[p])
+        for files in ([p,p],[self.ref],[p,self.pic("same",5)],[self.pic("also used",1)]):
+            with self.assertRaisesRegex(ValueError,"重复"):
+                self.command("start",reserve=files)
+        self.assertFalse(self.page.exists())
+        info=self.command("start",reserve=[p])
+        self.assertFalse(info["reserve"]["ready"])
+        before=(self.page/"review.json").read_bytes()
+        for reused in (p,self.pic("renamed",5)):
+            with self.assertRaisesRegex(ValueError,"留出"):
+                self.command("rate",image=reused)
+        self.assertEqual(before,(self.page/"review.json").read_bytes())
+        self.command("rate")
+        with self.assertRaisesRegex(ValueError,"锁定"):
+            self.command("status",holdout=[self.pic("switch",6)])
+        with self.assertRaisesRegex(ValueError,"一个留出组"):
+            self.command("status",holdout=[p],reserved=True)
+        held=self.command("status",reserved=True)["holdout"]
+        self.assertEqual(held["unmeasured_details"],[dict(input_index=1,measured_rows=0)])
+        self.assertIn("missing",held)
+        self.assertEqual(held["drafts"],[])
+
+    def test_changed_or_missing_control_does_not_block_ranking_or_export(self):
+        p=self.pic("extra",3)
+        self.command("start",reserve=[p])
+        self.pic("extra",7)
+        original=self.command("rate")
+        with self.assertRaisesRegex(ValueError,"留出的原样已变化"):
+            self.command("status",reserved=True)
+        p.unlink()
+        with self.assertRaises(OSError):
+            self.command("status",reserved=True)
+        self.assertEqual(self.command("status"),original)
+        self.assertEqual(self.command("finish")["selected"],1)
+
+    def test_unreserved_status_requires_explicit_pages(self):
+        self.command("start")
+        self.command("rate")
+        with self.assertRaisesRegex(ValueError,"未预留"):
+            self.command("status",reserved=True)
+        self.assertNotIn("holdout",self.command("status"))
+
+    def test_close_pair_checks_omissions_without_seeing_controls_or_counting_errors(self):
+        refs=[self.pic("ref"+str(i),i) for i in range(3,9)]
+        original=session.inspect_file
+        def inspect(path,paper,**kwargs):
+            digest,_=original(path,paper,**kwargs)
+            with Image.open(path) as im:
+                value=im.getpixel((1,40))
+            if value==40:
+                return digest,None
+            fraction={3:.2,4:.2,5:.25,6:.25,7:.3,8:.3,14:.21,15:.29}.get(value,.25)
+            return digest,np.array([.06,.45,.15,fraction])
+        with patch.object(session,"inspect_file",side_effect=inspect):
+            self.command("start",reference=[self.pic("short",40),*refs],limit=3)
+            self.command("rate",error="漏字",checked=False,scores=None,notes=None)
+            first=self.command("rate",image=self.pic("first",14))
+            self.assertNotIn("near_tie",first)
+            done=self.command("rate",image=self.pic("second",15))
+            pair=done["near_tie"]
+            self.assertEqual((pair["selected"],pair["alternate"],pair["margin"]),(2,3,0))
+            test=pair["leave_one_out"]
+            self.assertEqual((test["usable"],test["selected_ahead"],test["alternate_ahead"],test["tied"]),
+                             (6,2,2,2))
+            self.assertEqual((test["minimum"],test["maximum"]),(-2.88,2.88))
+            held=self.command("status",holdout=[self.pic("extra"+str(i),i) for i in range(16,22)])
+            self.assertEqual(held["near_tie"],pair)
+            self.assertEqual(self.command("finish")["near_tie"],pair)
+
     def test_resized_copy_cannot_supply_a_fifth_reference(self):
         refs=[self.ruled(i) for i in range(4)]
         extra=self.ruled(2,2)
@@ -1008,6 +1108,7 @@ class DiskFlow(unittest.TestCase):
             self.assertNotIn("near_pair",self.command("status",holdout=extra[:4])["holdout"])
             pair=check["near_pair"]
             self.assertEqual((pair["selected"],pair["alternate"]),(2,3))
+            self.assertNotIn("leave_one_out",info["near_tie"])
             self.assertEqual(pair["delta"],dict(primary=.9,holdout=-.6))
             self.assertIn("随参考页改变",pair["comparison"])
             self.assertEqual((self.page/"review.json").read_bytes(),saved)

@@ -180,12 +180,14 @@ def start(args):
     refs, hashes, rows, observed, positions, blue = [], [], [], [], [], []
     usable, spans, widths, pixels, plain = [], [], [], [], []
     known, excluded, faint, light = [], [], [], []
-    screen = args.paper != "manual" and len(args.reference)>1
+    reserve = getattr(args, "reserve", None)
+    require(not reserve or args.paper != "manual", "纯目视模式无法复算疏密")
+    screen = args.paper != "manual" and (len(args.reference)>1 or bool(reserve))
+    pages = PageData(patterns=screen)
     for idx, p in enumerate(args.reference,1):
         path = p.resolve(strict=True)
-        details, guide = [], {"want_pattern":screen, "check_faint":True}
-        profiles = [] if screen else None
-        sha, row = inspect_file(path, args.paper, details=details, profiles=profiles, guide=guide)
+        sha, row = pages.read(path, args.paper)
+        details, guide, profiles = pages.rows[path], pages.guides[path], pages.profiles[path]
         fingerprint = guide.get("pixels")
         if sha.hex() in hashes or (fingerprint and fingerprint in pixels):
             require(sample_marks is None, "样本有重复，请去重后重数划改")
@@ -295,6 +297,16 @@ def start(args):
             grid["last_available_pct"] = round(last,2)
             grid["check_template"] = "按原纸宽度保留页眉页脚，首条连续线视为上边界。目视查验首末格，另纸、裁切或误检时按实际格子。"
         info["layout"] = grid
+    if reserve:
+        # Any photo supplied as an extra camera or paper example is also seen.
+        for extra in (template, softness):
+            if extra is not None:
+                pages.read(extra.resolve(strict=True), args.paper)
+        control, skipped, copies, manifest = inspect_controls(job, args.folder.resolve(), pages, reserve)
+        job["reserved"] = manifest
+        info["reserve"] = dict(supplied=len(manifest), usable=len(control), unmeasured=len(skipped),
+                               possible_copies=len(copies), ready=len(control)>=5,
+                               note="仅预检页数。定稿后用 status --reserved 核对原批次，缺测不补分。")
     job["initial"] = {k:v for k,v in info.items() if k != "python"}
     return job, info
 
@@ -497,6 +509,7 @@ def page_state(job, folder, pages):
         if "near_tie" in result:
             other = job["rounds"][result["near_tie"]["alternate"]-1]
             result["near_tie"]["alternate_file"] = str(folder / other["file"])
+            check_margin(job, folder, pages, result)
         selected = result["history"][result["best"]-1]
         if result["action"] == "revise" and "paper_guide" in selected and "verification_note" not in best:
             initial = job.get("initial", {})
@@ -517,6 +530,38 @@ def page_state(job, folder, pages):
             if probes:
                 result["inspect_best"] = probes
     return result
+
+
+def check_margin(job, folder, pages, result):
+    """Vary only the reference set of the two fixed finalists. Preserve all scores."""
+    pair = result["near_tie"]
+    records = [result["history"][pair[k]-1] for k in ("selected", "alternate")]
+    if any("spacing" not in r for r in records):
+        return
+    samples = {}
+    for name in job["references"]:
+        digest, row = pages.results[folder/name]
+        if row is not None:
+            samples[digest] = row
+    refs = list(samples.values())
+    if len(refs) < 6:
+        return
+    values = [pages.results[folder/job["rounds"][r["round"]-1]["file"]][1] for r in records]
+    # The four reviewed parts already account for the lower score on recheck.
+    visual = [sum(v for k,v in r["parts"].items() if k != "疏密" and v is not None)
+              for r in records]
+    margins = []
+    for i in range(len(refs)):
+        subset = refs[:i] + refs[i+1:]
+        totals = [round(base + float(spacing(row, subset)[0].sum()), 4)
+                  for base, row in zip(visual, values)]
+        margins.append(round(totals[0]-totals[1], 4))
+    pair["leave_one_out"] = dict(
+        usable=len(refs), minimum=min(margins), maximum=max(margins),
+        selected_ahead=sum(d>0 for d in margins), tied=margins.count(0),
+        alternate_ahead=sum(d<0 for d in margins),
+        note="每次少用一页可测原样，固定目测分，复算两稿总分差。仅检查这批原样的影响，"
+             "不能代替独立留出验证，不改分或改选。")
 
 
 def compare_close_spacing(pair, drafts):
@@ -540,12 +585,8 @@ def compare_close_spacing(pair, drafts):
     return info
 
 
-def check_holdout(job, folder, pages, result, paths):
-    """Read a reserved set only after selection. Never feed it into the ranking."""
-    require(result["action"] in DELIVER, "选稿尚未确定，留出的原样请在定稿后再看")
-    require(job["paper"] != "manual", "纯目视模式无法复算疏密")
-    # state() has already inspected all original references and drafts,
-    # including rejected ones. Exclude their bytes and displayed pixels.
+def inspect_controls(job, folder, pages, paths):
+    """Keep reserved vectors separate from the primary references and prompts."""
     seen = {digest for digest, _ in pages.results.values()}
     pixels = {g["pixels"] for g in pages.guides.values() if g.get("pixels")}
     known = []
@@ -555,11 +596,12 @@ def check_holdout(job, folder, pages, result, paths):
         remember(folder / name, {"reference":index})
     for index, draft in enumerate(job["rounds"], 1):
         remember(folder / draft["file"], {"round":index})
-    control, skipped, excluded = [], [], []
+    control, skipped, excluded, manifest = [], [], [], []
     for index, path in enumerate(paths, 1):
         source = path.resolve(strict=True)
         digest, vector = pages.read(source, job["paper"])
         signature = pages.guides[source].get("pixels")
+        manifest.append(dict(file=str(source), sha256=digest.hex(), pixels=signature))
         require(digest not in seen and (not signature or signature not in pixels),
                 f"留出样本第 {index} 页与原样、试稿或另一留出页重复，请核对原始文件")
         seen.add(digest)
@@ -574,6 +616,21 @@ def check_holdout(job, folder, pages, result, paths):
             skipped.append(index)
         else:
             control.append(vector)
+    return control, skipped, excluded, manifest
+
+
+def check_holdout(job, folder, pages, result, paths):
+    """Only compare drafts after selection. Never feed the controls into ranking."""
+    require(result["action"] in DELIVER, "选稿尚未确定，留出的原样请在定稿后再看")
+    require(job["paper"] != "manual", "纯目视模式无法复算疏密")
+    if paths is None:
+        require(job.get("reserved"), "本页未预留原样，可用 status --holdout 指定另留的照片")
+        paths = [Path(item["file"]) for item in job["reserved"]]
+    else:
+        require("reserved" not in job, "本页已锁定留出组，请用 status --reserved 核对原批次")
+    control, skipped, excluded, manifest = inspect_controls(job, folder, pages, paths)
+    if "reserved" in job:
+        require(job["reserved"] == manifest, "留出的原样已变化，请先恢复原文件")
     report = dict(selected=result["best"], supplied=len(paths), usable=len(control),
                   unmeasured=skipped, maximum=25, drafts=[],
                   note="只复算疏密。不能验证书写者身份、同页裁切或是否参与过出图。"
@@ -582,6 +639,10 @@ def check_holdout(job, folder, pages, result, paths):
         report["possible_copies"] = dict(excluded=excluded, note=COPY_NOTE)
     if len(control) < 5:
         report["missing"] = "可测留出页不足五张，不能给出独立疏密分。"
+        if skipped:
+            report["unmeasured_details"] = [
+                dict(input_index=i, measured_rows=len(pages.rows[Path(manifest[i-1]["file"])]))
+                for i in skipped]
         return report
     refs = [pages.results[folder / name][1] for name in job["references"]]
     refs = [v for v in refs if v is not None]
@@ -646,9 +707,11 @@ def process(args):
         return result
 
     job = load(folder)
+    reserved = getattr(args, "reserved", False)
+    holdout = getattr(args, "holdout", None)
     pages = PageData(collect=op == "rate" and args.checked and job["paper"] != "manual",
                      focus="softness" in job.get("initial",{}),
-                     patterns=op=="status" and bool(getattr(args,"holdout",None)))
+                     patterns=op=="status" and bool(holdout or reserved))
     if op == "reject":
         reject_review(job, args.number, args.error, getattr(args, "readback", None))
         after = state(job, folder, pages)
@@ -658,8 +721,9 @@ def process(args):
     before = state(job, folder, pages)
     action = before["action"]
     if op == "status":
-        if getattr(args, "holdout", None):
-            before["holdout"] = check_holdout(job, folder, pages, before, args.holdout)
+        if holdout or reserved:
+            require(not (holdout and reserved), "一次只核对一个留出组")
+            before["holdout"] = check_holdout(job, folder, pages, before, holdout)
         return with_strikes(job, before)
     if op == "confirm":
         require(action in {"verify_overlap", "verify_paper"}, "没有等待确认的试稿")
@@ -708,6 +772,9 @@ def process(args):
         require(all(d["sha256"] != sha for d in job["rounds"]), "已登记该图，请查看 status")
         pages.read(src, job["paper"])
         pixels = pages.guides[src].get("pixels")
+        for item in job.get("reserved", []):
+            require(item["sha256"] != sha and (not pixels or item["pixels"] != pixels),
+                    "不能把留出原样当成试稿")
         if pixels:
             require(pixels not in job.get("reference_pixels", []), "试稿与原样的像素相同")
             # Older sessions may have hashed opaque alpha or grey RGB channels.
@@ -750,10 +817,13 @@ def main():
         if op in ("start", "status"):
             p.add_argument("--strike", action="append", help="check one proposed deletion against the target, repeat per item")
         if op == "status":
-            p.add_argument("--holdout", type=Path, nargs="+", help="reserved same-writer pages for a read-only spacing check after selection")
+            controls = p.add_mutually_exclusive_group()
+            controls.add_argument("--holdout", type=Path, nargs="+", help="other same-writer pages for a read-only spacing check after selection")
+            controls.add_argument("--reserved", action="store_true", help="check the set locked at start, after selection")
         if op == "start":
             p.add_argument("--paper", required=True, choices=(*PAPERS, "manual"))
             p.add_argument("--reference", required=True, nargs="+", type=Path)
+            p.add_argument("--reserve", type=Path, nargs="+", help="lock optional held-out pages and preview counts only")
             p.add_argument("--limit", type=int, default=5)
             p.add_argument("--target", type=Path, help="UTF-8 approved visible text for independent readback")
             p.add_argument("--marks", help="exact total, or digits/Han/symbols e.g. 1/1/1")
