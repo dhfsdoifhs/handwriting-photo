@@ -11,7 +11,7 @@ import tempfile
 import numpy as np
 from PIL import Image
 
-from measure_page import PAPERS, measure, overlap_lines, plan, possible_copy, spacing
+from measure_page import LIGHT_PAPERS, PAPERS, measure, overlap_lines, plan, possible_copy, spacing
 from review import check_applicability, inspect_file, require, review, visual
 from page_checks import (add_diagnostics, dotted_sheet, effective_lines, examples, grid_check, mark_plan, paper_checks,
                          mark_counts, run_width, softness_reference, read_text,
@@ -32,6 +32,10 @@ NEXT = {
 }
 DELIVER = {"pass", "keep_best", "insufficient_evidence"}
 FAINT_NOTE = "按图高百分比核对淡线附近的文字、图表和短式。新增位置只供目视检查，不参与评分或划改折算。"
+SHADE_NOTE = ("已预选明暗不均的实线纸。按局部纸面亮度测量，paper_levels 是纸面亮度估计的第 10 和 90 百分位。"
+              "用 ink_y_pct 按图高百分比看原笔迹，measured_y_pct 是对齐横线后的位置。"
+              "high_y_pct 为前一行下方可能跨格的笔画，未作独立一行。核对分母、高起笔的短句和阴影边界。"
+              "同页原样、试稿和留出页统一方法，不能按得分换纸型。")
 LIGHT_NOTE = ("已预选淡横线纸。仅纸面定位用较浅阈值，正文仍按原墨色条件测量。"
               "原图复查用 ink_y_pct，按图高百分比定位每行墨迹。measured_y_pct 沿纸格对齐，两者逐行对应。留意图表、分式和框边。"
               "本页原样、试稿和留出页统一方法，不能换纸型择高分。")
@@ -197,7 +201,7 @@ def start(args):
         hashes.append(sha.hex())
         if guide.get("faint_rules"):
             faint.append(dict(reference=len(refs), **guide["faint_rules"]))
-        if args.paper=="ruled-light":
+        if args.paper in LIGHT_PAPERS:
             light.append(dict(reference=len(refs), used=row is not None, **guide.get("light_grid",{})))
         if fingerprint:
             pixels.append(fingerprint)
@@ -227,7 +231,7 @@ def start(args):
     if faint:
         info["faint_rules"] = dict(references=faint, note=FAINT_NOTE)
     if light:
-        info["light_grid"] = dict(references=light, note=LIGHT_NOTE)
+        info["light_grid"] = dict(references=light, note=SHADE_NOTE if args.paper=="ruled-shade" else LIGHT_NOTE)
     if target is not None:
         content = read_text(target)
         job["target"] = dict(source=str(target.resolve()), text=content)
@@ -478,8 +482,9 @@ def page_state(job, folder, pages):
             record["blue_share"] = guide.get("blue_share")
         if guide.get("faint_rules"):
             record["faint_rules"] = dict(**guide["faint_rules"], note=FAINT_NOTE)
-        if job["paper"]=="ruled-light":
-            record["light_grid"] = dict(**guide.get("light_grid",{}),note=LIGHT_NOTE)
+        if job["paper"] in LIGHT_PAPERS:
+            note=SHADE_NOTE if job["paper"]=="ruled-shade" else LIGHT_NOTE
+            record["light_grid"] = dict(**guide.get("light_grid",{}),note=note)
     if result["action"] == "repair":
         result["repair_file"] = str(folder / job["rounds"][-1]["file"])
     if result["action"] == "revise" and "error" in result["history"][-1]:

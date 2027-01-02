@@ -601,6 +601,117 @@ class DiskFlow(unittest.TestCase):
         a[8:32,15:150:4]=True
         self.assertFalse(edge())
 
+    def shaded_sample(self, seed, scale=1, faint=14, *, dots=False, sparse=False):
+        path=self.ruled(seed,scale=scale,faint=faint)
+        with Image.open(path) as im:
+            g=np.array(im)
+        if sparse:
+            g[316*scale:,80*scale:]=240
+            for y in range(375,856,60):
+                g[y*scale:(y+2)*scale,80*scale:-35*scale]=205
+        if dots:
+            for y in range(135,856,60):
+                g[(y-40)*scale:(y-38)*scale,35*scale:-35*scale:2]=154
+        y,x=np.indices(g.shape,dtype=np.float32)/len(g)
+        paper=1-.34*y-.16*x
+        data=np.rint(g*paper).astype(np.uint8)
+        Image.fromarray(data).save(path)
+        return path
+
+    def test_shade_changes_only_analysis_and_agrees_on_flat_paper(self):
+        for count in (0,8,14):
+            path=self.ruled(9,faint=count)
+            with Image.open(path) as im:
+                data=np.array(im)
+            original=data.copy()
+            ink,printing=m.shade_masks(data)
+            np.testing.assert_array_equal(ink,m.ink_mask(data,"ruled"))
+            np.testing.assert_array_equal(ink,m.ink_mask(data,"ruled-shade"))
+            np.testing.assert_array_equal(printing,m.light_mask(data))
+            np.testing.assert_array_equal(data,original)
+            n,base=m.measure(path,"ruled-light")
+            n2,metrics=m.measure(path,"ruled-shade")
+            self.assertEqual(n,n2)
+            np.testing.assert_array_equal(metrics,base)
+
+    def test_shade_restores_bands_under_light_gradient(self):
+        for scale in (1,2):
+            n,expected=m.measure(self.ruled(7,scale),"ruled")
+            page=self.shaded_sample(7,scale)
+            previous=page.read_bytes()
+            details,guide=[],{}
+            count,row=m.measure(page,"ruled-shade",details,guide=guide)
+            self.assertEqual(count,n)
+            np.testing.assert_array_equal(row,expected)
+            grid=guide["light_grid"]
+            lo,hi=grid["paper_levels"]
+            self.assertGreater(hi-lo,50)
+            self.assertEqual(len(grid["ink_y_pct"]),n)
+            self.assertEqual(grid["measured_y_pct"],[round(x[0]*100,2) for x in details])
+            np.testing.assert_array_equal(m.measure(page,"ruled-shade")[1],expected)
+            self.assertEqual(page.read_bytes(),previous)
+
+    def test_shade_rejects_dots_even_on_a_dark_gradient(self):
+        for scale in (1,2):
+            page=self.shaded_sample(15,scale,dots=True)
+            with self.assertRaisesRegex(ValueError,"internal guides"):
+                m.measure(page,"ruled-shade")
+
+    def test_shade_does_not_measure_a_dark_empty_footer(self):
+        page=self.shaded_sample(12,sparse=True)
+        info={}
+        _,row=review.inspect_file(page,"ruled-shade",guide=info)
+        self.assertIsNone(row)
+        self.assertIn("missing",info["light_grid"])
+        self.assertTrue(all(y<36 for y in info["light_grid"].get("ink_y_pct",[])))
+
+    def test_shade_uses_displayed_green_channel(self):
+        path=self.shaded_sample(4)
+        with Image.open(path) as im:
+            green=np.asarray(im)
+        rgb=np.stack((green//2,green,np.full_like(green,255)),axis=-1)
+        for base,color in zip(m.shade_masks(green),m.shade_masks(rgb)):
+            np.testing.assert_array_equal(base,color)
+
+    def test_shade_flags_a_high_fragment_only_after_a_low_row(self):
+        page=self.ruled(34)
+        with Image.open(page) as im:
+            data=np.array(im)
+        data[259:313,90:820]=240
+        for x in range(210,500,19):
+            data[262:279,x:x+6]=19
+        Image.fromarray(data).save(page)
+        info={}
+        n,vals=m.measure(page,"ruled-shade",guide=info)
+        self.assertEqual(n,12)
+        self.assertEqual(info["light_grid"]["high_y_pct"],[30.0])
+        np.testing.assert_array_equal(vals,m.measure(page,"ruled-shade")[1])
+        # A high line after a blank band is independent of the previous text.
+        data[200:253,90:820]=240
+        Image.fromarray(data).save(page)
+        info={}
+        n,_=m.measure(page,"ruled-shade",guide=info)
+        self.assertEqual(n,12)
+        self.assertNotIn("high_y_pct",info["light_grid"])
+        self.assertIn(30.0,info["light_grid"]["ink_y_pct"])
+
+    def test_shade_job_keeps_method_for_trials_and_holdout(self):
+        refs=[self.shaded_sample(i) for i in range(5)]
+        start=self.command("start",paper="ruled-shade",reference=refs)
+        self.assertEqual(start["usable_references"],5)
+        self.assertIn("局部纸面",start["light_grid"]["note"])
+        self.assertEqual(self.command("status")["light_grid"],start["light_grid"])
+        out=self.command("rate",image=self.shaded_sample(8))
+        trial,=out["history"]
+        self.assertIn("spacing",trial)
+        self.assertIn("paper_levels",trial["light_grid"])
+        self.assertNotIn("faint_rules",trial)
+        saved=(self.page/"review.json").read_bytes()
+        new=self.command("status",holdout=[self.shaded_sample(i) for i in range(10,15)])
+        self.assertEqual(new["holdout"]["usable"],5)
+        self.assertEqual(new["history"],out["history"])
+        self.assertEqual((self.page/"review.json").read_bytes(),saved)
+
     def test_light_paper_uses_the_same_body_mask_for_all_print_strengths(self):
         control=self.ruled(8)
         n,base=m.measure(control,"ruled")

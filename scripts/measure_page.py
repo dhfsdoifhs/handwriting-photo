@@ -6,7 +6,8 @@ import numpy as np
 from PIL import Image
 
 PLAIN_PAPERS = ('plain', 'plain-blue')
-PAPERS = ('dotted', 'ruled', 'ruled-light', *PLAIN_PAPERS)
+LIGHT_PAPERS = ('ruled-light', 'ruled-shade')
+PAPERS = ('dotted', 'ruled', *LIGHT_PAPERS, *PLAIN_PAPERS)
 
 
 def displayed_pixels(im):
@@ -80,6 +81,8 @@ def ink_mask(data, paper, guide=None):
     """Measure only. Blue is an explicit reviewer choice, never a colour guess."""
     if paper not in PAPERS:
         raise ValueError('unknown paper')
+    if paper == 'ruled-shade':
+        return shade_masks(data,guide)[0]
     gray = data[:, :, 1] if data.ndim == 3 else data
     threshold = .76 * float(np.median(gray[::12, ::12]))
     ink = gray < threshold
@@ -480,6 +483,38 @@ def light_mask(data):
     return gray < .91*float(np.median(gray[::12,::12]))
 
 
+def shade_masks(data, guide=None):
+    """Measure broad shadows locally. Never save or modify the photograph."""
+    gray=data[:,:,1] if data.ndim==3 else data
+    h,w=gray.shape
+    cols=16
+    rows=max(2,round(cols*h/w))
+    sx,sy=w/cols,h/rows
+    depth=max(4,min(36,int(min(sx,sy))))
+    ys=((np.arange(rows*depth)+.5)*sy/depth).astype(int)
+    xs=((np.arange(cols*depth)+.5)*sx/depth).astype(int)
+    samples=gray[np.ix_(ys,xs)].reshape(rows,depth,cols,depth)
+    # The upper part of the brightness distribution is mostly paper.
+    # The outside columns may contain a binding or desk.
+    grid=np.percentile(samples,70,axis=(1,3))
+    grid[:,0],grid[:,-1]=grid[:,1],grid[:,-2]
+    if guide is not None:
+        guide.setdefault("light_grid",{})["paper_levels"]=[
+            round(float(x),1) for x in np.percentile(grid,[10,90])]
+    xp=(np.arange(cols)+.5)*sx
+    byrow=np.array([np.interp(np.arange(w),xp,row) for row in grid],np.float32)
+    v=np.clip((np.arange(h)+.5)/sy-.5,0,rows-1)
+    i=np.minimum(v.astype(int),rows-2)
+    frac=(v-i).astype(np.float32)[:,None]
+    ink,printing=np.empty_like(gray,bool),np.empty_like(gray,bool)
+    for offset in range(0,h,256):
+        part=slice(offset,offset+256)
+        bg=byrow[i[part]]*(1-frac[part])+byrow[i[part]+1]*frac[part]
+        ink[part]=gray[part]<.76*bg
+        printing[part]=gray[part]<.91*bg
+    return ink,printing
+
+
 def light_levels(light, ink, info):
     """Fixed preselected method. No fallback or scoring both ways."""
     if not .002<light.mean()<.40:
@@ -556,22 +591,29 @@ def measure(path,paper,details=None,profiles=None,guide=None):
             guide["pixels"] = pixel_digest(data)
             if guide.get("want_edge"):
                 guide["edge"] = edge_readings(data)
-        ink=ink_mask(data, paper, guide)
+        if paper=='ruled-shade':
+            ink,light=shade_masks(data,guide)
+        else:
+            ink=ink_mask(data, paper, guide)
     if not .002<ink.mean()<.40: raise ValueError('check contrast and background')
     if guide is not None and guide.get("want_pattern"):
         guide["pattern"] = page_pattern(ink)
-    if paper=='ruled-light':
-        info={}
-        if guide is not None:
-            guide["light_grid"]=info
-        light=light_mask(data)
+    if paper in LIGHT_PAPERS:
+        info=guide.setdefault("light_grid",{}) if guide is not None else {}
+        if paper=='ruled-light':
+            light=light_mask(data)
         rows=[]
         try:
             located=light_levels(light,ink,info)
+            if paper=='ruled-shade':
+                # A dense row of thick downstrokes on a high resolution
+                # photograph can look like a second guide. Check the leading
+                # edge of each vertical ink run only for the printed dots.
+                light[1:] &= ~light[:-1]
             result=_measure_ink(ink,paper,rows,profiles,guide,located,
                                 screen_lines=True,light_print=light)
         except (ValueError,IndexError):
-            info["missing"]="淡线定位或可测字行不足。核对纸型、阴影和隔行印刷，不能补分。"
+            info["missing"]="横线定位或可测字行不足。核对纸型、阴影和隔行印刷，不能补分。"
             raise
         info["measured_y_pct"]=[round(y*100,2) for y,*_ in rows]
         if len(rows)<5:
@@ -621,6 +663,7 @@ def _measure_ink(ink,paper,details,profiles,guide,located,*,screen_lines=False,l
     physical = {}
     bands=plain_rows(ink,with_x=True) if plain else ruled_rows(
         ink,paper=='dotted',guide,located,light_print=light_print,origins=origins)
+    previous_low=None
     for center,pitch,obj,*x in bands:
         if profiles is not None and not plain:
             mask, rel = obj
@@ -664,6 +707,16 @@ def _measure_ink(ink,paper,details,profiles,guide,located,*,screen_lines=False,l
             continue
         height=float(np.percentile(marks,97)-np.percentile(marks,3))
         if height<.22: continue
+        if paper=='ruled-shade':
+            body_center=float(np.median(marks))
+            if (previous_low is not None and 0<center-previous_low<1.23*pitch
+                    and body_center>.65 and np.mean((marks>.20)&(marks<.60))<.40):
+                # Often the bottom half of a fraction in the preceding row.
+                if guide is not None:
+                    y=origins[center]+float(np.median(np.nonzero(mask)[0]))
+                    guide["light_grid"].setdefault("high_y_pct",[]).append(round(100*y/ink.shape[0],2))
+                continue
+            previous_low=center if body_center<.45 else None
         groups.setdefault(center,[]).append((pitch,height,local,active.sum()))
         if details is not None:
             # Point at ink, not an empty baseline when a fraction crosses a rule.
